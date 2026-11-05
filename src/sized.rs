@@ -6,7 +6,7 @@ use std::{
     str::FromStr,
 };
 
-use crate::{Encoder, InvalidPctString, PctStr, scan::scan_keep_run, util::find_percent};
+use crate::{Encoder, InvalidPctString, PctStr, scan::scan_keep_run};
 
 /// Owned, mutable percent-encoded string.
 ///
@@ -18,17 +18,11 @@ pub struct PctString(Vec<u8>);
 impl PctString {
     /// Create a new owned percent-encoded string.
     ///
-    /// The input string is checked for correct percent-encoding.
-    /// If the test fails, a [`InvalidPctString`] error is returned.
+    /// The input is checked with [`PctStr::validate`]. If the check fails, a
+    /// [`InvalidPctString`] error is returned.
     pub fn new<B: Into<Vec<u8>>>(bytes: B) -> Result<Self, InvalidPctString<Vec<u8>>> {
         let bytes = bytes.into();
-        if find_percent(&bytes).is_none() {
-            return match core::str::from_utf8(&bytes) {
-                Ok(_) => Ok(Self(bytes)),
-                Err(_) => Err(InvalidPctString(bytes)),
-            };
-        }
-        if PctStr::validate(bytes.iter().copied()) {
+        if PctStr::new(&bytes).is_ok() {
             Ok(Self(bytes))
         } else {
             Err(InvalidPctString(bytes))

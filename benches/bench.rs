@@ -55,6 +55,26 @@ fn encoded_all_percent(byte_len: usize) -> String {
     out
 }
 
+/// Escapes that decode to multi-byte UTF-8 (`é`, `€`), so validation has to
+/// run the full UTF-8 check on the decoded bytes.
+fn encoded_utf8_percent(byte_len: usize) -> String {
+    let mut out = String::with_capacity(byte_len);
+    while out.len() + 15 <= byte_len {
+        out.push_str("%C3%A9%E2%82%AC");
+    }
+    out
+}
+
+/// Raw non-ASCII text between escapes, so validation has to check the input
+/// bytes as well as the decoded ones.
+fn encoded_utf8_raw(byte_len: usize) -> String {
+    let mut out = String::with_capacity(byte_len);
+    while out.len() + 7 <= byte_len {
+        out.push_str("é€%20");
+    }
+    out
+}
+
 fn encoded_mixed(byte_len: usize) -> String {
     let mut out = String::with_capacity(byte_len);
     let mut i = 0;
@@ -158,6 +178,12 @@ fn bench_validate(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("mixed", size), &mx, |b, s| {
             b.iter(|| PctStr::new(black_box(s.as_str())).is_ok())
         });
+        for (name, input) in [("utf8_percent", encoded_utf8_percent(size)), ("utf8_raw", encoded_utf8_raw(size))] {
+            group.throughput(Throughput::Bytes(input.len() as u64));
+            group.bench_with_input(BenchmarkId::new(name, size), &input, |b, s| {
+                b.iter(|| PctStr::new(black_box(s.as_str())).is_ok())
+            });
+        }
     }
     group.finish();
 }

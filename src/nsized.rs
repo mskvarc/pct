@@ -7,7 +7,7 @@ use core::{
 use crate::{
     InvalidPctString,
     rfc3986::{Chunk, normalize_escape},
-    util::{HEX_VAL, TryEncodedBytes, find_percent},
+    util::{HEX_VAL, find_percent},
 };
 
 #[cfg(feature = "std")]
@@ -50,8 +50,8 @@ pub struct PctStr([u8]);
 impl PctStr {
     /// Create a new percent-encoded string slice.
     ///
-    /// The input slice is checked for correct percent-encoding.
-    /// If the test fails, a [`InvalidPctString`] error is returned.
+    /// The input is checked with [`PctStr::validate`]. If the check fails, a
+    /// [`InvalidPctString`] error is returned.
     pub fn new<S: AsRef<[u8]> + ?Sized>(input: &S) -> Result<&PctStr, InvalidPctString<&S>> {
         let input_bytes = input.as_ref();
         if find_percent(input_bytes).is_none() {
@@ -64,7 +64,9 @@ impl PctStr {
             FastCheck::Valid => Ok(unsafe { Self::new_unchecked(input_bytes) }),
             FastCheck::Invalid => Err(InvalidPctString(input)),
             FastCheck::NeedsFullCheck => {
-                if Self::validate(input_bytes.iter().copied()) {
+                // The input is a slice, so its own UTF-8 check can run on it
+                // whole; only the decoded bytes need streaming.
+                if core::str::from_utf8(input_bytes).is_ok() && validate_decoded(input_bytes.iter().copied(), None) {
                     Ok(unsafe { Self::new_unchecked(input_bytes) })
                 } else {
                     Err(InvalidPctString(input))
@@ -85,10 +87,20 @@ impl PctStr {
         unsafe { core::mem::transmute::<&[u8], &PctStr>(input.as_ref()) }
     }
 
-    /// Checks that the given iterator produces a valid percent-encoded string.
+    /// Checks that the given bytes form a valid percent-encoded string:
+    ///
+    /// * every `%` starts an escape, `%` followed by two hex digits;
+    /// * the bytes as given are UTF-8;
+    /// * the bytes they decode to are UTF-8 too, as `core::str::from_utf8`
+    ///   defines it: no overlong forms, surrogates or code points past
+    ///   U+10FFFF.
+    ///
+    /// This is stricter than RFC 3986, whose escapes may carry any octet. To
+    /// normalize URI or IRI components holding such escapes (`%FF`), use the
+    /// [`rfc3986`](crate::rfc3986) module, which looks at syntax only.
     pub fn validate(input: impl Iterator<Item = u8>) -> bool {
-        let chars = TryEncodedBytes::new(input);
-        utf8_decode::TryDecoder::new(chars).all(|r| r.is_ok())
+        let mut raw = Utf8Stream::new();
+        validate_decoded(input, Some(&mut raw)) && raw.finish()
     }
 
     /// Length of the decoded string (character count).
@@ -212,6 +224,108 @@ impl PctStr {
             // SAFETY: decoded bytes form valid UTF-8 because `validate` passed.
             String::from_utf8_unchecked(out)
         }
+    }
+}
+
+/// Checks that `input` holds only well-formed escapes and decodes to UTF-8,
+/// given that the input bytes themselves are UTF-8. With `raw`, that premise
+/// is checked here too, by feeding it every input byte.
+///
+/// Since `%` is ASCII, UTF-8 input splits around its escapes into literal runs
+/// of whole characters. A character can therefore not straddle an escape and
+/// a literal byte, and the decoding is UTF-8 exactly when every maximal run of
+/// consecutive escapes decodes to UTF-8 on its own. Literal bytes are never
+/// decoded or checked a second time.
+fn validate_decoded(mut input: impl Iterator<Item = u8>, mut raw: Option<&mut Utf8Stream>) -> bool {
+    let mut escapes = Utf8Stream::new();
+    while let Some(byte) = input.next() {
+        if let Some(raw) = raw.as_deref_mut() {
+            // Hex digits are ASCII, so feeding only the literal bytes and the
+            // `%`s gives the raw stream the same verdict.
+            if !raw.push(byte) {
+                return false;
+            }
+        }
+        if byte != b'%' {
+            if !escapes.end_run() {
+                return false;
+            }
+            continue;
+        }
+        let (Some(hi), Some(lo)) = (input.next(), input.next()) else {
+            return false;
+        };
+        let (h, l) = (HEX_VAL[hi as usize], HEX_VAL[lo as usize]);
+        if h | l == 0xFF || !escapes.push((h << 4) | l) {
+            return false;
+        }
+    }
+    escapes.end_run()
+}
+
+/// Bytes buffered by [`Utf8Stream`] before each check.
+const UTF8_CHUNK: usize = 128;
+
+/// Checks a byte stream fed one byte at a time for UTF-8, with the verdict
+/// `core::str::from_utf8` would give on the whole stream (or on each run, see
+/// [`Utf8Stream::end_run`]).
+///
+/// Bytes are checked in chunks. A character cut off at the end of a chunk is
+/// carried over to the next one, which is safe because `from_utf8` reports an
+/// incomplete tail (`error_len() == None`) separately from an invalid byte.
+struct Utf8Stream {
+    buf: [u8; UTF8_CHUNK],
+    len: usize,
+}
+
+impl Utf8Stream {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0; UTF8_CHUNK], len: 0 }
+    }
+
+    /// Adds `byte`. Returns `false` once the stream is known to be invalid.
+    #[inline]
+    fn push(&mut self, byte: u8) -> bool {
+        self.buf[self.len] = byte;
+        self.len += 1;
+        self.len < UTF8_CHUNK || self.check_chunk()
+    }
+
+    #[cold]
+    fn check_chunk(&mut self) -> bool {
+        match core::str::from_utf8(&self.buf[..self.len]) {
+            Ok(_) => {
+                self.len = 0;
+                true
+            }
+            Err(e) if e.error_len().is_none() => {
+                // At most three bytes of an unfinished character remain.
+                let start = e.valid_up_to();
+                self.buf.copy_within(start..self.len, 0);
+                self.len -= start;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether everything pushed since the last call is UTF-8. Starts over
+    /// afterwards.
+    #[inline]
+    fn end_run(&mut self) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        let ok = core::str::from_utf8(&self.buf[..self.len]).is_ok();
+        self.len = 0;
+        ok
+    }
+
+    /// Whether the whole stream is UTF-8.
+    #[inline]
+    fn finish(mut self) -> bool {
+        self.end_run()
     }
 }
 
@@ -699,8 +813,8 @@ mod rfc3986_tests {
 mod fast_check_tests {
     use super::{FastCheck, PctStr, validate_fast};
 
-    /// Cross-check `validate_fast` (plus fallback) against the original
-    /// `TryDecoder`-based `validate` over a pseudo-random input population.
+    /// Cross-check `validate_fast` (plus fallback) against `validate` over a
+    /// pseudo-random input population.
     #[test]
     fn fast_vs_full() {
         // Small deterministic LCG for repeatable "random" bytes.
@@ -726,6 +840,100 @@ mod fast_check_tests {
             };
             let full = PctStr::validate(buf.iter().copied());
             assert_eq!(fast, full, "mismatch for {:?}", buf);
+        }
+    }
+
+    /// The definition `validate` implements, spelled out with `std`: every
+    /// `%` starts an escape, and both the input and its decoding are UTF-8.
+    fn reference(input: &[u8]) -> bool {
+        let mut decoded = Vec::new();
+        let mut i = 0;
+        while i < input.len() {
+            if input[i] == b'%' {
+                let Some(hex) = input.get(i + 1..i + 3) else { return false };
+                let Some(byte) = std::str::from_utf8(hex).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+                    return false;
+                };
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return false;
+                }
+                decoded.push(byte);
+                i += 3;
+            } else {
+                decoded.push(input[i]);
+                i += 1;
+            }
+        }
+        std::str::from_utf8(input).is_ok() && std::str::from_utf8(&decoded).is_ok()
+    }
+
+    fn accepted(input: &[u8]) -> bool {
+        let by_new = PctStr::new(input).is_ok();
+        assert_eq!(by_new, PctStr::validate(input.iter().copied()), "new and validate disagree on {input:?}");
+        assert_eq!(
+            by_new,
+            crate::PctString::new(input.to_vec()).is_ok(),
+            "PctStr and PctString disagree on {input:?}"
+        );
+        by_new
+    }
+
+    #[test]
+    fn raw_bytes_must_be_utf8() {
+        for input in [&b"\xC3%A9"[..], b"%C3\xA9", b"\xFF%20", b"%20\x80"] {
+            assert!(!accepted(input), "{input:?}");
+        }
+        assert!(accepted("é%20€".as_bytes()));
+    }
+
+    #[test]
+    fn decoded_bytes_must_be_utf8() {
+        // Overlong forms, surrogates, past U+10FFFF, stray continuation, truncated.
+        for input in [
+            "%C0%80",
+            "%C1%BF",
+            "%E0%80%80",
+            "%E0%9F%BF",
+            "%F0%80%80%80",
+            "%F0%8F%BF%BF",
+            "%ED%A0%80",
+            "%F4%90%80%80",
+            "%80",
+            "%C3",
+            "%E2%82",
+        ] {
+            assert!(!accepted(input.as_bytes()), "{input}");
+        }
+        for input in ["%C3%A9", "%E2%82%AC", "%F0%9F%A6%80", "%EF%BF%BF", "%F4%8F%BF%BF", "%C3%A9%E2%82%ACx"] {
+            assert!(accepted(input.as_bytes()), "{input}");
+        }
+    }
+
+    /// Characters cut by the 128-byte chunk boundary, in either stream.
+    #[test]
+    fn characters_across_chunk_boundaries() {
+        for pad in 120..136 {
+            let a = "a".repeat(pad);
+            assert!(accepted(format!("{a}%F0%9F%A6%80").as_bytes()), "decoded, pad {pad}");
+            assert!(accepted(format!("{a}🦀%20").as_bytes()), "raw, pad {pad}");
+            assert!(!accepted(format!("{a}%F0%80%80%80").as_bytes()), "overlong, pad {pad}");
+        }
+    }
+
+    #[test]
+    fn agrees_with_reference() {
+        let mut state: u32 = 0x1234_5678;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as u8
+        };
+        // Bytes drawn from a pool rich in `%`, hex digits and UTF-8 lead and
+        // continuation bytes, so that both checks are exercised.
+        const POOL: &[u8] = b"%%%%0123456789abcdefABCDEFxyz\x80\xA0\xBF\xC0\xC2\xC3\xE0\xE2\xED\xF0\xF4\xFF";
+        for _ in 0..20_000 {
+            let len = (next() as usize) % 300;
+            let input: Vec<u8> = (0..len).map(|_| POOL[next() as usize % POOL.len()]).collect();
+            assert_eq!(accepted(&input), reference(&input), "{input:?}");
         }
     }
 }
