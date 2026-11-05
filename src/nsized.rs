@@ -538,6 +538,14 @@ impl<'a, H: Hasher> ChunkedWriter<'a, H> {
 
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
+        // Short runs, typical between dense escapes, are cheaper pushed one
+        // byte at a time than through a variable-length `memcpy`.
+        if bytes.len() <= 8 {
+            for &byte in bytes {
+                self.push(byte);
+            }
+            return;
+        }
         if self.len > 0 {
             let n = (HASH_CHUNK - self.len).min(bytes.len());
             self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
