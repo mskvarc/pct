@@ -3,7 +3,7 @@ name = "pct"
 description = "Percent-encoded strings for URL, URI, IRI, etc."
 version = "4.1.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.85.1"
 authors = [
     "Timothée Haudebourg <author@haudebourg.net>",
     "Matej Škvarč <matej.skvarc@senlab.io>",
