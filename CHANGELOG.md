@@ -2,70 +2,89 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v4.1.0] - 2026-11-05
+
+### ⚡ Performance
+- hash values without escapes without copying
+- push short runs byte by byte when hashing
+
+### 🐛 Bug Fixes
+- address rfc 3986 correctness quirks
+- reject non-utf-8 input and overlong escapes in validation
+- hash equal strings alike under per-call hashers
+
+### 📚 Documentation
+- stop ascii_keep_lo_shuf linking to a private item
+- update changelog
+
+### 🚀 Features
+- add rfc3986 module for syntax-only escape normalization
+
+### 🧹 Chores
+- update msrv
+
 ## [v4.0.1] - 2026-04-23
 
 ### ⚡ Performance
-- Hash optimizations
+- hash optimizations
 
 ### 🎨 Style
-- Reformat code
+- reformat code
 
 ### 🚀 Features
-- Rfc3986 normalization
+- rfc3986 normalization
 
 ### 🧹 Chores
-- Bump version
-- Add changelog
+- bump version
+- add changelog
 
 ## [v4.0.0] - 2026-04-23
 
 ### ⚡ Performance
-- Nightly portable simd path
-- Swar plain-run scanner + byte-level encode_bytes
-- Byte-level validate and decode paths
-- Fast path in encode
-- Byte-level eq/ord/hash + len
+- nightly portable simd path
+- swar plain-run scanner + byte-level encode_bytes
+- byte-level validate and decode paths
+- fast path in encode
+- byte-level eq/ord/hash + len
 
 ### 🎨 Style
-- Reformat code
-- Reformat code
+- reformat code
+- reformat code
 
 ### 🏗️ Build
-- Add benchmark suite
+- add benchmark suite
 
 ### 🐛 Bug Fixes
-- Sort out performance regressions
-- Make example work
-- Crate name updates
-- Updated crate name
+- sort out performance regressions
+- make example work
+- crate name updates
+- updated crate name
 
 ### 👷 CI
-- Remove workflow
+- remove workflow
 
 ### 📚 Documentation
-- Update readme
+- update readme
 
 ### 🔧 Refactor
-- Rework manifest
-- Markdown licenses
+- rework manifest
+- markdown licenses
 
 ### 🚀 Features
-- Lookup tables + hex decode fast path
-- New/decode fast paths
-- Memchr helper
+- lookup tables + hex decode fast path
+- new/decode fast paths
+- memchr helper
 
 ### 🧹 Chores
-- Add cliff configuration
-- Memchr by default
-- Remove borrow<str>
-- Update rustfmt configuration
+- add cliff configuration
+- memchr by default
+- remove borrow<str>
+- update rustfmt configuration
 
 ## [v3.0.1] - 2026-01-28
 
 ### 🐛 Bug Fixes
 - No std issues.
-
-## [v3.0.0] - 2026-01-28
 
 ### 🔧 Refactor
 - Various API improvements. ⚠️ **BREAKING**
