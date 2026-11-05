@@ -60,7 +60,7 @@ impl PctString {
     /// use pct::{PctString, UriReserved};
     ///
     /// let pct_string = PctString::encode("Hello World!".chars(), UriReserved::Any);
-    /// println!("{}", pct_string.as_str()); // => Hello World%21
+    /// assert_eq!(pct_string.as_str(), "Hello%20World%21");
     /// ```
     pub fn encode<E: Encoder>(src: impl IntoIterator<Item = char>, encoder: E) -> PctString {
         static HEX: &[u8; 16] = b"0123456789ABCDEF";

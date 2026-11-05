@@ -20,7 +20,7 @@ pub use uri::*;
 /// use pct::{PctString, UriReserved};
 ///
 /// let pct_string = PctString::encode("Hello World!".chars(), UriReserved::Any);
-/// println!("{}", pct_string.as_str()); // => Hello World%21
+/// assert_eq!(pct_string.as_str(), "Hello%20World%21");
 /// ```
 ///
 /// Custom encoder implementation:
@@ -37,7 +37,7 @@ pub use uri::*;
 /// }
 ///
 /// let pct_string = PctString::encode("Hello World!".chars(), CustomEncoder);
-/// println!("{}", pct_string.as_str()); // => %48ello %57orld%21
+/// assert_eq!(pct_string.as_str(), "%48ello%20%57orld%21");
 /// ```
 pub trait Encoder {
     /// Decide if the given character must be encoded.

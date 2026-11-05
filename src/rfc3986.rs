@@ -3,14 +3,18 @@
 //! [`PctStr`](crate::PctStr) requires its escapes to decode to UTF-8. URIs and
 //! IRIs do not: `%FF` is a valid octet, and a component may hold one byte of a
 //! multi-byte character. This module only looks at syntax. An escape is `%`
-//! followed by two hex digits, whatever it decodes to, and a `%` that does not
-//! start an escape is passed through as literal text.
+//! followed by two hex digits, whatever it decodes to.
+//!
+//! A `%` that does not start an escape is not valid RFC 3986 syntax. It
+//! normalizes to `%25`, the escape for `%` itself. The normal form is then
+//! always well-formed, so normalizing it again changes nothing: were the `%`
+//! kept, `%%34%31` would normalize to `%41`, and that to `A`.
 //!
 //! ```
 //! use pct::rfc3986::{Chunk, chunks};
 //!
 //! let normalized: Vec<u8> = chunks("a%7e%2f%FF%").flat_map(|c| c.as_bytes().to_vec()).collect();
-//! assert_eq!(normalized, b"a~%2F%FF%");
+//! assert_eq!(normalized, b"a~%2F%FF%25");
 //!
 //! let mut parts = chunks("A%41%2f");
 //! assert_eq!(parts.next(), Some(Chunk::Literal("A")));
@@ -31,7 +35,8 @@ pub enum Chunk<'a> {
     /// An escaped unreserved octet (`ALPHA` / `DIGIT` / `-` / `.` / `_` /
     /// `~`), decoded.
     Decoded(u8),
-    /// Any other escape: `%` and its two hex digits, uppercased.
+    /// Any other escape: `%` and its two hex digits, uppercased. A `%` that
+    /// starts no escape comes out as `%25`.
     Encoded([u8; 3]),
 }
 
@@ -49,7 +54,9 @@ impl Chunk<'_> {
 /// Splits `s` into the chunks of its RFC 3986 §6.2.2.2 normal form.
 ///
 /// Concatenating [`Chunk::as_bytes`] gives the normal form. Two strings are
-/// equivalent under §6.2.2.2 exactly when those byte streams are equal.
+/// equivalent under §6.2.2.2 exactly when those byte streams are equal. The
+/// normal form is ASCII wherever `s` is, holds only well-formed escapes, and
+/// is its own normal form.
 pub fn chunks(s: &str) -> Chunks<'_> {
     Chunks { rest: s }
 }
@@ -68,24 +75,23 @@ impl<'a> Iterator for Chunks<'a> {
         if bytes.is_empty() {
             return None;
         }
-        if let Some(escape) = escape_at(bytes, 0) {
-            self.rest = &self.rest[3..];
-            return Some(escape);
+        if bytes[0] == b'%' {
+            return Some(match escape_at(bytes, 0) {
+                Some(escape) => {
+                    self.rest = &self.rest[3..];
+                    escape
+                }
+                None => {
+                    self.rest = &self.rest[1..];
+                    Chunk::Encoded(*b"%25")
+                }
+            });
         }
-        // Literal text runs up to the next `%` that starts an escape. A `%`
-        // is ASCII, so every cut lands on a character boundary.
-        let mut end = 1;
-        while let Some(i) = find_percent(&bytes[end..]) {
-            if escape_at(bytes, end + i).is_some() {
-                end += i;
-                let (literal, rest) = self.rest.split_at(end);
-                self.rest = rest;
-                return Some(Chunk::Literal(literal));
-            }
-            end += i + 1;
-        }
-        let literal = self.rest;
-        self.rest = "";
+        // Literal text runs up to the next `%`. A `%` is ASCII, so the cut
+        // lands on a character boundary.
+        let end = find_percent(bytes).unwrap_or(bytes.len());
+        let (literal, rest) = self.rest.split_at(end);
+        self.rest = rest;
         Some(Chunk::Literal(literal))
     }
 }
@@ -147,18 +153,50 @@ mod tests {
     }
 
     #[test]
-    fn passes_through_what_is_not_an_escape() {
-        for s in ["%", "%4", "a%", "%%41", "%g1", "100%", "%é"] {
-            let expected: Vec<u8> = s.replace("%41", "A").into_bytes();
-            assert_eq!(normal(s), expected, "{s:?}");
+    fn encodes_a_percent_that_starts_no_escape() {
+        for (s, expected) in [
+            ("%", "%25"),
+            ("%4", "%254"),
+            ("a%", "a%25"),
+            ("%%41", "%25A"),
+            ("%g1", "%25g1"),
+            ("100%", "100%25"),
+            ("%é", "%25é"),
+            ("%%34%31", "%2541"),
+        ] {
+            assert_eq!(normal(s), expected.as_bytes(), "{s:?}");
         }
     }
 
     #[test]
     fn literals_are_maximal_and_non_empty() {
         let parts: Vec<_> = chunks("ab%%7Ecd%").collect();
-        assert_eq!(parts, [Chunk::Literal("ab%"), Chunk::Decoded(b'~'), Chunk::Literal("cd%")]);
+        assert_eq!(
+            parts,
+            [
+                Chunk::Literal("ab"),
+                Chunk::Encoded(*b"%25"),
+                Chunk::Decoded(b'~'),
+                Chunk::Literal("cd"),
+                Chunk::Encoded(*b"%25")
+            ]
+        );
         assert_eq!(chunks("").next(), None);
+    }
+
+    #[test]
+    fn normal_form_is_idempotent() {
+        let mut state: u32 = 0x0bad_cafe;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize
+        };
+        const POOL: &[char] = &['%', '%', '%', '2', '5', '4', '1', 'e', 'E', 'f', 'g', '7', 'a', 'é', '/'];
+        for _ in 0..20_000 {
+            let s: String = (0..next() % 24).map(|_| POOL[next() % POOL.len()]).collect();
+            let once = String::from_utf8(normal(&s)).unwrap();
+            assert_eq!(String::from_utf8(normal(&once)).unwrap(), once, "{s:?}");
+        }
     }
 
     #[test]

@@ -9,7 +9,13 @@ pub enum IriReserved {
     /// Encode characters reserved in any IRI component.
     Any,
 
-    /// Encode characters reserved in a path segment.
+    /// Encode characters reserved in a path segment: everything but `ipchar`
+    /// (RFC 3987 §2.2), so `/` is encoded and `:` and `@` are kept.
+    ///
+    /// The first segment of a relative-path reference may not hold a `:`
+    /// (RFC 3986 §4.2), or it reads as a scheme. Encoding such a segment is
+    /// left to the caller: prefix it with `./`, or encode `:` with a custom
+    /// [`Encoder`].
     Path,
 
     /// Encode characters reserved in a query.
@@ -23,7 +29,7 @@ impl IriReserved {
     fn is_reserved_but_safe(&self, c: char) -> bool {
         match self {
             Self::Any => false,
-            Self::Path => is_sub_delim(c) || c == '@',
+            Self::Path => is_sub_delim(c) || matches!(c, ':' | '@'),
             Self::Query => is_sub_delim(c) || is_iprivate(c) || matches!(c, ':' | '@' | '/' | '?'),
             Self::Fragment => is_sub_delim(c) || matches!(c, ':' | '@' | '/' | '?'),
         }
@@ -122,7 +128,7 @@ const fn build_keep_table(variant: u8) -> [u8; 128] {
         let sub_delim = matches!(b, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
         let safe = match variant {
             0 => false,                                                   // Any
-            1 => sub_delim || b == b'@',                                  // Path
+            1 => sub_delim || matches!(b, b':' | b'@'),                   // Path
             2 | 3 => sub_delim || matches!(b, b':' | b'@' | b'/' | b'?'), // Query/Fragment
             _ => false,
         };

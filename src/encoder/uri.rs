@@ -6,9 +6,22 @@ use super::Encoder;
 /// according to [RFC 3986](https://tools.ietf.org/html/rfc3986).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UriReserved {
+    /// Encode characters reserved in any URI component.
     Any,
+
+    /// Encode characters reserved in a path segment: everything but `pchar`
+    /// (RFC 3986 §3.3), so `/` is encoded and `:` and `@` are kept.
+    ///
+    /// The first segment of a relative-path reference may not hold a `:`
+    /// (RFC 3986 §4.2), or it reads as a scheme. Encoding such a segment is
+    /// left to the caller: prefix it with `./`, or encode `:` with a custom
+    /// [`Encoder`].
     Path,
+
+    /// Encode characters reserved in a query.
     Query,
+
+    /// Encode characters reserved in a fragment.
     Fragment,
 }
 
@@ -16,7 +29,7 @@ impl UriReserved {
     fn is_reserved_but_safe(&self, c: char) -> bool {
         match self {
             Self::Any => false,
-            Self::Path => is_sub_delim(c) || c == '@',
+            Self::Path => is_sub_delim(c) || matches!(c, ':' | '@'),
             Self::Query | Self::Fragment => is_sub_delim(c) || matches!(c, ':' | '@' | '/' | '?'),
         }
     }
@@ -92,7 +105,7 @@ const fn build_keep_table(variant: u8) -> [u8; 128] {
         let sub_delim = matches!(b, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
         let safe = match variant {
             0 => false,                                                   // Any
-            1 => sub_delim || b == b'@',                                  // Path
+            1 => sub_delim || matches!(b, b':' | b'@'),                   // Path
             2 | 3 => sub_delim || matches!(b, b':' | b'@' | b'/' | b'?'), // Query/Fragment
             _ => false,
         };
@@ -129,6 +142,19 @@ mod tests {
             &pct_string.as_str(),
             &"%D1%82%D1%80%D0%B0%D0%B4%D0%B8%D1%86%D0%B8%D0%BE%D0%BD%D0%BD%D0%BE%D0%B5%20%D0%BF%D0%BE%D0%BB%D1%8C%D1%81%D0%BA%D0%BE%D0%B5%20%D0%B1%D0%BB%D1%8E%D0%B4%D0%BE%00"
         );
+    }
+
+    #[test]
+    fn path_keeps_pchar() {
+        for encoder in [&UriReserved::Path as &dyn Encoder, &crate::IriReserved::Path] {
+            for c in ":@!$&'()*+,;=-._~aZ9".chars() {
+                assert!(!encoder.encode(c), "{c:?}");
+            }
+            for c in "/?#[]% ".chars() {
+                assert!(encoder.encode(c) || c == '%', "{c:?}");
+            }
+        }
+        assert_eq!(PctString::encode("a:b@c/d".chars(), UriReserved::Path).as_str(), "a:b@c%2Fd");
     }
 
     #[test]

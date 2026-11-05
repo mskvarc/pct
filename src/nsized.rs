@@ -95,7 +95,9 @@ impl PctStr {
     ///   defines it: no overlong forms, surrogates or code points past
     ///   U+10FFFF.
     ///
-    /// This is stricter than RFC 3986, whose escapes may carry any octet. To
+    /// Nothing else is checked: characters a URI component would need
+    /// encoded, such as a space or `#`, are accepted as they are. And it is
+    /// stricter than RFC 3986, whose escapes may carry any octet. To
     /// normalize URI or IRI components holding such escapes (`%FF`), use the
     /// [`rfc3986`](crate::rfc3986) module, which looks at syntax only.
     pub fn validate(input: impl Iterator<Item = u8>) -> bool {
@@ -705,6 +707,9 @@ impl<'a, H: Hasher> ChunkedWriter<'a, H> {
         if self.len > 0 {
             self.hasher.write(&self.buf[..self.len]);
         }
+        // Same terminator as `str`'s `Hash`, so a string hashed as part of a
+        // larger value is prefix-free: `("ab", "c")` and `("a", "bc")` differ.
+        self.hasher.write_u8(0xFF);
     }
 }
 
@@ -794,6 +799,27 @@ mod rfc3986_tests {
             assert_eq!(PctStr::new(x).unwrap(), PctStr::new(y).unwrap());
             assert_eq!(call_sensitive(x, false), call_sensitive(y, false), "Hash {x:?} {y:?}");
         }
+    }
+
+    #[test]
+    fn hash_is_prefix_free() {
+        fn h<T: Hash>(v: T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+        fn p(s: &str) -> &PctStr {
+            PctStr::new(s).unwrap()
+        }
+        assert_ne!(h((p("ab"), p("c"))), h((p("a"), p("bc"))));
+        assert_ne!(h((p(""), p("a"))), h((p("a"), p(""))));
+        let rfc = |a: &str, b: &str| {
+            let mut h = DefaultHasher::new();
+            p(a).hash_rfc3986(&mut h);
+            p(b).hash_rfc3986(&mut h);
+            h.finish()
+        };
+        assert_ne!(rfc("ab", "c"), rfc("a", "bc"));
     }
 
     #[test]
