@@ -493,6 +493,14 @@ impl<'a> core::iter::FusedIterator for Rfc3986Bytes<'a> {}
 /// escape's two hex digits to `escape`.
 #[inline]
 fn for_each_escape<H: Hasher>(bytes: &[u8], out: &mut ChunkedWriter<'_, H>, mut escape: impl FnMut(u8, u8, &mut ChunkedWriter<'_, H>)) {
+    if out.len == 0 && find_percent(bytes).is_none() {
+        // Nothing to decode: hand the input over in the chunks the buffer
+        // would have produced, without copying it.
+        for chunk in bytes.chunks(HASH_CHUNK) {
+            out.hasher.write(chunk);
+        }
+        return;
+    }
     let mut rest = bytes;
     while let Some(i) = find_percent(rest) {
         out.write(&rest[..i]);
