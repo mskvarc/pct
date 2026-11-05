@@ -48,6 +48,9 @@
 //! assert_eq!(pct_string.as_str(), "%48ello%20%57orld%21")
 //! ```
 //!
+//! For RFC 3986 §6.2.2.2 normalization of URI and IRI components, whose escapes
+//! need not decode to UTF-8, see the [`rfc3986`] module.
+//!
 //! [`String`]: std::string::String
 //! [`PctStr`]: crate::nsized::PctStr
 //! [`PctString`]: crate::sized::PctString
@@ -58,6 +61,7 @@
 pub(crate) mod encoder;
 mod error;
 mod nsized;
+pub mod rfc3986;
 // The scanner is only used from the `std`-gated `encode_bytes`; silence unused
 // warnings when std is disabled.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]

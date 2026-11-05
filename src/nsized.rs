@@ -6,6 +6,7 @@ use core::{
 
 use crate::{
     InvalidPctString,
+    rfc3986::{Chunk, normalize_escape},
     util::{HEX_VAL, TryEncodedBytes, find_percent},
 };
 
@@ -171,16 +172,11 @@ impl PctStr {
             let mut prev = 0usize;
             for pct in memchr::memchr_iter(b'%', bytes) {
                 hasher.write(&bytes[prev..pct]);
-                let h1 = bytes[pct + 1];
-                let h2 = bytes[pct + 2];
-                let a = HEX_VAL[h1 as usize];
-                let c = HEX_VAL[h2 as usize];
-                debug_assert!(a != 0xFF && c != 0xFF);
-                let decoded = (a << 4) | c;
-                if is_unreserved_byte(decoded) {
-                    hasher.write(&[decoded]);
-                } else {
-                    hasher.write(&[b'%', to_upper_hex_byte(h1), to_upper_hex_byte(h2)]);
+                // PctStr invariant: two hex digits follow every `%`.
+                let escape = normalize_escape(bytes[pct + 1], bytes[pct + 2]);
+                debug_assert!(escape.is_some());
+                if let Some(escape) = escape {
+                    hasher.write(escape.as_bytes());
                 }
                 prev = pct + 3;
             }
@@ -468,20 +464,6 @@ impl<'a> Iterator for Chars<'a> {
 
 impl<'a> core::iter::FusedIterator for Chars<'a> {}
 
-#[inline]
-fn is_unreserved_byte(b: u8) -> bool {
-    matches!(b,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-        | b'-' | b'.' | b'_' | b'~'
-    )
-}
-
-#[inline]
-fn to_upper_hex_byte(b: u8) -> u8 {
-    // ASCII hex digit — PctStr invariant — uppercase if lowercase.
-    if b >= b'a' { b - b'a' + b'A' } else { b }
-}
-
 /// RFC 3986 §6.2.2.2 normalized byte iterator.
 ///
 /// Yields the bytes of the underlying string after decoding only those
@@ -516,19 +498,18 @@ impl<'a> Iterator for Rfc3986Bytes<'a> {
         }
         let b = *self.iter.next()?;
         if b == b'%' {
-            // SAFETY: PctStr invariant guarantees two hex digits follow.
+            // PctStr invariant: two hex digits follow every `%`.
             let h1 = *self.iter.next().unwrap();
             let h2 = *self.iter.next().unwrap();
-            let a = HEX_VAL[h1 as usize];
-            let c = HEX_VAL[h2 as usize];
-            debug_assert!(a != 0xFF && c != 0xFF);
-            let decoded = (a << 4) | c;
-            if is_unreserved_byte(decoded) {
-                return Some(decoded);
+            match normalize_escape(h1, h2) {
+                Some(Chunk::Decoded(decoded)) => return Some(decoded),
+                Some(Chunk::Encoded([_, h1, h2])) => {
+                    self.pending = [h1, h2];
+                    self.pending_len = 2;
+                    self.pending_pos = 0;
+                }
+                _ => debug_assert!(false, "PctStr holds an invalid escape"),
             }
-            self.pending = [to_upper_hex_byte(h1), to_upper_hex_byte(h2)];
-            self.pending_len = 2;
-            self.pending_pos = 0;
             return Some(b'%');
         }
         Some(b)
