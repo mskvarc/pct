@@ -158,36 +158,22 @@ impl PctStr {
         self.bytes_rfc3986().cmp(other.bytes_rfc3986())
     }
 
-    /// RFC 3986 §6.2.2.2 hash. Bulk-writes plain runs between `%`s and, for
-    /// each triplet, writes either the decoded unreserved byte or the three
-    /// bytes of the (uppercased) `%XX`.
+    /// RFC 3986 §6.2.2.2 hash, consistent with [`PctStr::eq_rfc3986`]: it
+    /// hashes the `bytes_rfc3986` stream, so strings that compare equal hash
+    /// alike under any [`Hasher`].
     pub fn hash_rfc3986<H: Hasher>(&self, hasher: &mut H) {
-        let bytes: &[u8] = &self.0;
-        #[cfg(feature = "memchr")]
-        {
-            if find_percent(bytes).is_none() {
-                hasher.write(bytes);
-                return;
+        let mut out = ChunkedWriter::new(hasher);
+        for_each_escape(&self.0, &mut out, |hi, lo, out| {
+            // PctStr invariant: two hex digits follow every `%`.
+            let escape = normalize_escape(hi, lo);
+            debug_assert!(escape.is_some());
+            match escape {
+                Some(Chunk::Decoded(byte)) => out.push(byte),
+                Some(escape) => out.write(escape.as_bytes()),
+                None => {}
             }
-            let mut prev = 0usize;
-            for pct in memchr::memchr_iter(b'%', bytes) {
-                hasher.write(&bytes[prev..pct]);
-                // PctStr invariant: two hex digits follow every `%`.
-                let escape = normalize_escape(bytes[pct + 1], bytes[pct + 2]);
-                debug_assert!(escape.is_some());
-                if let Some(escape) = escape {
-                    hasher.write(escape.as_bytes());
-                }
-                prev = pct + 3;
-            }
-            hasher.write(&bytes[prev..]);
-        }
-        #[cfg(not(feature = "memchr"))]
-        {
-            for b in self.bytes_rfc3986() {
-                b.hash(hasher);
-            }
-        }
+        });
+        out.finish();
     }
 
     /// Decoding.
@@ -347,32 +333,17 @@ impl PartialOrd<PctString> for PctStr {
 
 impl Hash for PctStr {
     #[inline]
+    /// Hashes the decoded bytes, consistent with `PartialEq`, so strings
+    /// that compare equal hash alike under any [`Hasher`].
     fn hash<H: Hasher>(&self, hasher: &mut H) {
-        let bytes: &[u8] = &self.0;
-        #[cfg(feature = "memchr")]
-        {
-            if find_percent(bytes).is_none() {
-                hasher.write(bytes);
-                return;
-            }
-            let mut prev = 0usize;
-            for pct in memchr::memchr_iter(b'%', bytes) {
-                hasher.write(&bytes[prev..pct]);
-                // SAFETY-ish: PctStr invariant guarantees %XX with valid hex.
-                let a = crate::util::HEX_VAL[bytes[pct + 1] as usize];
-                let b = crate::util::HEX_VAL[bytes[pct + 2] as usize];
-                debug_assert!(a != 0xFF && b != 0xFF);
-                hasher.write(&[(a << 4) | b]);
-                prev = pct + 3;
-            }
-            hasher.write(&bytes[prev..]);
-        }
-        #[cfg(not(feature = "memchr"))]
-        {
-            for b in self.bytes() {
-                b.hash(hasher)
-            }
-        }
+        let mut out = ChunkedWriter::new(hasher);
+        for_each_escape(&self.0, &mut out, |hi, lo, out| {
+            // PctStr invariant: two hex digits follow every `%`.
+            let (a, b) = (HEX_VAL[hi as usize], HEX_VAL[lo as usize]);
+            debug_assert!(a != 0xFF && b != 0xFF);
+            out.push((a << 4) | b);
+        });
+        out.finish();
     }
 }
 
@@ -518,6 +489,95 @@ impl<'a> Iterator for Rfc3986Bytes<'a> {
 
 impl<'a> core::iter::FusedIterator for Rfc3986Bytes<'a> {}
 
+/// Writes the bytes of `bytes` outside its escapes to `out`, and hands each
+/// escape's two hex digits to `escape`.
+#[inline]
+fn for_each_escape<H: Hasher>(bytes: &[u8], out: &mut ChunkedWriter<'_, H>, mut escape: impl FnMut(u8, u8, &mut ChunkedWriter<'_, H>)) {
+    let mut rest = bytes;
+    while let Some(i) = find_percent(rest) {
+        out.write(&rest[..i]);
+        match rest.get(i + 1..i + 3) {
+            Some(&[hi, lo]) => {
+                escape(hi, lo, out);
+                rest = &rest[i + 3..];
+            }
+            _ => {
+                // Unreachable for a valid `PctStr`; stay total regardless.
+                out.write(&rest[i..]);
+                rest = &[];
+            }
+        }
+    }
+    out.write(rest);
+}
+
+/// Feeds a hasher a byte stream in fixed-size chunks.
+///
+/// `Hasher::write` is not required to be streaming: hashers such as `FxHasher`
+/// mix each call separately, so `write(b"ab")` and `write(b"a"); write(b"b")`
+/// differ. Values that compare equal must reach the hasher as identical calls.
+/// The chunk boundaries here depend only on the position in the stream, never
+/// on where the input's escapes happened to fall.
+struct ChunkedWriter<'a, H> {
+    hasher: &'a mut H,
+    buf: [u8; HASH_CHUNK],
+    len: usize,
+}
+
+const HASH_CHUNK: usize = 128;
+
+impl<'a, H: Hasher> ChunkedWriter<'a, H> {
+    #[inline]
+    fn new(hasher: &'a mut H) -> Self {
+        Self {
+            hasher,
+            buf: [0; HASH_CHUNK],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        if self.len > 0 {
+            let n = (HASH_CHUNK - self.len).min(bytes.len());
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            bytes = &bytes[n..];
+            if self.len < HASH_CHUNK {
+                return;
+            }
+            self.hasher.write(&self.buf);
+            self.len = 0;
+        }
+        // The buffer is empty here: whole chunks go straight from the input,
+        // making the same calls the buffer would.
+        let mut whole = bytes.chunks_exact(HASH_CHUNK);
+        for chunk in &mut whole {
+            self.hasher.write(chunk);
+        }
+        let tail = whole.remainder();
+        self.buf[..tail.len()].copy_from_slice(tail);
+        self.len = tail.len();
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.buf[self.len] = byte;
+        self.len += 1;
+        if self.len == HASH_CHUNK {
+            self.hasher.write(&self.buf);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn finish(self) {
+        if self.len > 0 {
+            self.hasher.write(&self.buf[..self.len]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod rfc3986_tests {
     use super::*;
@@ -558,6 +618,52 @@ mod rfc3986_tests {
         let a = PctStr::new("a").unwrap();
         let b = PctStr::new("%62").unwrap(); // %62 = 'b'
         assert_eq!(a.cmp_rfc3986(b), core::cmp::Ordering::Less);
+    }
+
+    /// Mixes every `write` call separately, as `FxHasher` does.
+    #[derive(Default)]
+    struct CallSensitive(u64);
+
+    impl Hasher for CallSensitive {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            let mut call = DefaultHasher::new();
+            call.write(bytes);
+            self.0 = self.0.rotate_left(5) ^ call.finish();
+        }
+    }
+
+    fn call_sensitive(s: &str, rfc3986: bool) -> u64 {
+        let ps = PctStr::new(s).unwrap();
+        let mut h = CallSensitive::default();
+        if rfc3986 {
+            ps.hash_rfc3986(&mut h);
+        } else {
+            ps.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    #[test]
+    fn equal_values_reach_the_hasher_alike() {
+        let long = "x".repeat(300);
+        let pairs = [
+            ("a%7Eb".to_owned(), "a~b".to_owned()),
+            ("%2fb".to_owned(), "%2Fb".to_owned()),
+            (format!("{long}%7E{long}"), format!("{long}~{long}")),
+            (format!("{}%7E", "y".repeat(127)), format!("{}~", "y".repeat(127))),
+        ];
+        for (x, y) in &pairs {
+            assert!(PctStr::new(x).unwrap().eq_rfc3986(PctStr::new(y).unwrap()));
+            assert_eq!(call_sensitive(x, true), call_sensitive(y, true), "hash_rfc3986 {x:?} {y:?}");
+        }
+        for (x, y) in [("%41b", "Ab"), ("a%2Fb", "a/b"), ("%e2%82%acx", "€x")] {
+            assert_eq!(PctStr::new(x).unwrap(), PctStr::new(y).unwrap());
+            assert_eq!(call_sensitive(x, false), call_sensitive(y, false), "Hash {x:?} {y:?}");
+        }
     }
 
     #[test]
