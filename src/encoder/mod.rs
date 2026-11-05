@@ -64,7 +64,7 @@ pub trait Encoder {
     }
 
     /// Optional 16-byte nibble-shuffle derived from the ASCII keep table
-    /// (see [`crate::scan::build_lo_shuf`]). Enables a fully vectorized keep
+    /// (see `scan::build_lo_shuf`). Enables a fully vectorized keep
     /// lookup under `feature = "simd"`. Returning `None` falls back to the
     /// prefilter SIMD variant with a scalar keep-table probe.
     #[inline]
