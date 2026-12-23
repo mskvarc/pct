@@ -1,0 +1,35 @@
+name: deny
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Dependabot pull requests run this check too, since an update can bring in a new licence or a known vulnerability,
+# and the check needs no build.
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - licenses sources
+          - advisories
+          - bans
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check ${{ matrix.checks }}

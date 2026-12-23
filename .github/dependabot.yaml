@@ -1,0 +1,41 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directories:
+      - "."
+      - "/fuzz"
+    schedule:
+      interval: "daily"
+    rebase-strategy: "auto"
+    allow:
+      - dependency-type: "all"
+    ignore:
+      # The `pct4` dev-dependency is the 4.x release the benchmarks compare with.
+      - dependency-name: "pct"
+        versions: [">=5.0.0"]
+    open-pull-requests-limit: 50
+    commit-message:
+      prefix: "build"
+      include: "scope"
+  # The stable toolchain only. The nightly of fuzz/rust-toolchain.toml, which the workflows name too, is raised by hand,
+  # since a dated nightly would change every day.
+  - package-ecosystem: "rust-toolchain"
+    directories:
+      - "."
+    schedule:
+      interval: "daily"
+    rebase-strategy: "auto"
+    open-pull-requests-limit: 50
+    commit-message:
+      prefix: "build"
+      include: "scope"
+  - package-ecosystem: "github-actions"
+    directories:
+      - "."
+    schedule:
+      interval: "daily"
+    rebase-strategy: "auto"
+    open-pull-requests-limit: 50
+    commit-message:
+      prefix: "ci"
+      include: "scope"

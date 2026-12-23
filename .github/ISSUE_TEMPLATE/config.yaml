@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/mskvarc/pct/security/policy
+    about: Never open a public issue for a vulnerability. Report it privately, as the security policy describes.
+  - name: Discussions
+    url: https://github.com/mskvarc/pct/discussions
+    about: Ask a question, share an idea or show what you built.
+  - name: Documentation
+    url: https://docs.rs/pct
+    about: The API reference on docs.rs.

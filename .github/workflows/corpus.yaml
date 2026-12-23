@@ -1,0 +1,31 @@
+name: corpus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# A Dependabot pull request runs the quick check in check.yaml instead.
+jobs:
+  corpus:
+    name: cargo test --test url_corpus
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The URL lists are not in the repository; the script downloads them into tests/corpus/urls.
+      - run: tests/corpus/fetch-urls.sh
+      - run: cargo test --release --all-features --locked --test url_corpus -- --ignored

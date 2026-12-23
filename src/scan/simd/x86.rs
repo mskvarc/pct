@@ -1,0 +1,774 @@
+//! The x86 backend: picks SSE2, SSSE3 or AVX2 for each call.
+//!
+//! A target that enables AVX2 and POPCNT uses them directly. Otherwise, with `std`, the best level is detected once and
+//! kept in one `AtomicU8` that every operation reads, which costs one relaxed load per call. Without `std` only the
+//! features the target enables are used. At the AVX2 level the kernels of sixteen lanes (the short class scan and stop
+//! count, escaping, and the compaction of decoded lanes) run the SSSE3 code compiled in AVX2 functions, since AVX2
+//! implies SSSE3, which gives it the VEX form; the long class scan and stop count, validation from 32 bytes on, and the
+//! classification of what is decoded from 17 bytes on use 32-byte vectors.
+//!
+//! The AVX2 level also takes POPCNT, which every AVX2 CPU has and which `avx2` does not enable: without it `count_ones`
+//! compiles to about twenty instructions, and the stop count of [`count_stops`] runs one per chunk. At the SSSE3 level
+//! only the stop count takes POPCNT, where the CPU has it, since Core 2 has SSSE3 without POPCNT and no other kernel of
+//! that level gains from it (the x86 measurement of 2026-12-20).
+//!
+//! Every `feature_call!` here calls a function of a level the CPU has: an arm of `match level()` calls those of the
+//! level that [`level`] returned, which was detected or which the target enables, and what [`WithAvx2::known`] gives
+//! says the same of AVX2. Only these two make a value of [`WithSsse3`] or [`WithAvx2`], whose methods call the
+//! functions of their level. An SSE2 function has its feature on every target, since the `cfg_if!` of
+//! `scan` builds this backend only for targets that enable SSE2; and each entry of the module `variants` is listed with
+//! the detection flag of its level, which `detected` checks before it keeps the entry.
+#![expect(
+    clippy::inline_always,
+    reason = "the dispatch of a short operation is a load and a compare before the call, and has callers enough to stay out of line"
+)]
+
+/// Expands to its items in a build that detects the level at run time: with `std`, on a target that does not enable
+/// AVX2 and POPCNT, which would make AVX2 the level of every CPU the build runs on. The one place that names that build.
+macro_rules! with_detection {
+    ($($item:item)*) => {$(
+        #[cfg(all(feature = "std", not(all(target_feature = "avx2", target_feature = "popcnt"))))]
+        $item
+    )*};
+}
+
+/// Expands what it is given only in a build of the AVX-512 experiment, `--cfg pct_avx512` on x86-64 with `std` to
+/// detect the features: the one place that names that build, beside the declaration of the module `avx512` below.
+///
+/// `with_avx512! { items }` keeps the items, `with_avx512! { let … }` the statement, and `with_avx512!(return call)`
+/// returns `feature_call!(call)` from the enclosing function on a CPU that runs the AVX-512 kernels, which the function
+/// `avx512` of that module, in scope there, says.
+macro_rules! with_avx512 {
+    (return $($call:tt)*) => {
+        with_avx512!(@built if avx512() {
+            return feature_call!($($call)*);
+        })
+    };
+    (let $($statement:tt)*) => {
+        with_avx512!(@built let $($statement)*)
+    };
+    (@built $($tokens:tt)*) => {
+        #[cfg(all(target_arch = "x86_64", pct_avx512, feature = "std"))]
+        $($tokens)*
+    };
+    ($($item:item)*) => {$(
+        with_avx512!(@built $item);
+    )*};
+}
+
+/// Defines two functions with one body, each compiled with the features it names and documented apart: a sixteen-lane
+/// kernel with SSSE3 and the same kernel in the VEX form inside the AVX2 level, or the stop count with and without
+/// POPCNT.
+macro_rules! one_body {
+    (
+        $(#[$first_doc:meta])*
+        $first:ident: $first_features:literal,
+        $(#[$second_doc:meta])*
+        $second:ident: $second_features:literal,
+        fn $(<$($generic:ident: $bound:path),+>)? ($($param:tt)*) -> $output:ty $body:block
+    ) => {
+        $(#[$first_doc])*
+        #[target_feature(enable = $first_features)]
+        fn $first $(<$($generic: $bound),+>)? ($($param)*) -> $output $body
+
+        $(#[$second_doc])*
+        #[target_feature(enable = $second_features)]
+        fn $second $(<$($generic: $bound),+>)? ($($param)*) -> $output $body
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", pct_avx512, feature = "std"))]
+mod avx512;
+mod baseline;
+#[cfg(any(test, feature = "_fuzzing"))]
+mod variants;
+mod vector;
+
+#[cfg(any(test, feature = "_fuzzing"))]
+pub(crate) use crate::scan::simd::x86::variants::{decodes, variants};
+use crate::scan::{
+    AsciiBits,
+    Escapes,
+    Filled,
+    HighBytes,
+    NoRoom,
+    ScanClass,
+    Spelling,
+    mode::Mode,
+    scalar,
+    simd::{
+        decoder::{self, Stored},
+        encoder,
+        stops,
+        validator,
+        x86::vector::{Avx2, Baseline, Shuffle, Sse},
+    },
+};
+#[cfg(feature = "alloc")]
+use crate::scan::{DecodeWhole, whole::Whole};
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+with_detection! {
+    use core::sync::atomic::{AtomicU8, Ordering};
+}
+with_avx512! {
+    use crate::scan::simd::x86::avx512::{
+        avx512,
+        count_stops_avx512,
+        decode_avx512,
+        decode_small_avx512,
+        encode_avx512,
+        escape_small_avx512,
+        find_stop_avx512,
+        stops_small_avx512,
+        validate_avx512,
+    };
+}
+
+/// The x86 instruction sets the kernels use. Only [`level`] makes a value, so every value names a level this CPU runs.
+#[cfg_attr(
+    all(target_feature = "avx2", target_feature = "popcnt"),
+    expect(dead_code, reason = "a target that enables AVX2 and POPCNT always runs the AVX2 level")
+)]
+#[cfg_attr(
+    all(not(feature = "std"), not(all(target_feature = "avx2", target_feature = "popcnt"))),
+    expect(dead_code, reason = "without std there is no detection, so AVX2 runs only where the target enables it")
+)]
+enum Level {
+    /// SSE2 only.
+    Sse2,
+    /// SSE2 and SSSE3.
+    Ssse3,
+    /// SSE2, SSSE3, AVX2 and POPCNT.
+    Avx2,
+}
+
+/// The best level this CPU runs.
+#[cfg(all(target_feature = "avx2", target_feature = "popcnt"))]
+const fn level() -> Level {
+    Level::Avx2
+}
+
+/// Whether AVX2 is the level of every CPU this build runs on.
+#[cfg(any(not(feature = "std"), all(target_feature = "avx2", target_feature = "popcnt")))]
+const fn known_avx2() -> bool {
+    matches!(level(), Level::Avx2)
+}
+
+/// The best level the target enables.
+#[cfg(all(not(feature = "std"), not(all(target_feature = "avx2", target_feature = "popcnt"))))]
+const fn level() -> Level {
+    if cfg!(target_feature = "ssse3") { Level::Ssse3 } else { Level::Sse2 }
+}
+
+with_detection! {
+    /// The detected level as its number, `0` until the first detection.
+    static LEVEL: AtomicU8 = AtomicU8::new(0);
+
+    /// The number of [`Level::Avx2`].
+    const AVX2: u8 = 3;
+
+    /// Whether AVX2 was detected.
+    #[inline(always)]
+    fn known_avx2() -> bool {
+        LEVEL.load(Ordering::Relaxed) == AVX2
+    }
+
+    /// The best level this CPU runs.
+    #[inline]
+    fn level() -> Level {
+        match LEVEL.load(Ordering::Relaxed) {
+            1 => Level::Sse2,
+            2 => Level::Ssse3,
+            AVX2 => Level::Avx2,
+            0 | 4..=u8::MAX => detect(),
+        }
+    }
+
+    /// Detects the level and keeps it for later calls.
+    #[cold]
+    fn detect() -> Level {
+        let (level, number) = if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+            (Level::Avx2, AVX2)
+        } else if std::is_x86_feature_detected!("ssse3") {
+            (Level::Ssse3, 2)
+        } else {
+            (Level::Sse2, 1)
+        };
+        LEVEL.store(number, Ordering::Relaxed);
+        level
+    }
+}
+
+/// Whether the CPU has POPCNT, which the target enables.
+#[cfg(target_feature = "popcnt")]
+const fn popcnt() -> bool {
+    true
+}
+
+/// Whether the CPU has POPCNT, from the detection that `std` keeps, one relaxed load per call.
+#[cfg(all(feature = "std", not(target_feature = "popcnt")))]
+#[inline]
+fn popcnt() -> bool {
+    std::is_x86_feature_detected!("popcnt")
+}
+
+/// Whether the CPU has POPCNT, which without `std` only the target can say.
+#[cfg(all(not(feature = "std"), not(target_feature = "popcnt")))]
+const fn popcnt() -> bool {
+    false
+}
+
+/// The escape check, with SSE2.
+#[target_feature(enable = "sse2")]
+fn validate_sse2(bytes: &[u8]) -> Result<(), usize> {
+    validator::validate(Sse::<Baseline>::new(), bytes)
+}
+
+/// The decoder of input whose escapes are all valid, with SSE2.
+#[target_feature(enable = "sse2")]
+fn decode_sse2(src: &[u8], out: &mut [u8]) -> Result<usize, NoRoom> {
+    baseline::decode(Sse::<Baseline>::new(), src, out)
+}
+
+/// The escape check of input of at most 32 bytes, with SSE2, which every x86 target this backend serves enables, so
+/// that it inlines with no detection and no call.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn validate_short_sse2(bytes: &[u8]) -> Result<(), usize> {
+    validator::validate_short(Sse::<Baseline>::new(), bytes)
+}
+
+/// The escape check of input of 33 to 63 bytes, with SSE2.
+#[target_feature(enable = "sse2")]
+fn validate_medium_sse2(bytes: &[u8]) -> Result<(), usize> {
+    validator::validate_medium(Sse::<Baseline>::new(), bytes)
+}
+
+/// The class scan, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn find_stop_ssse3(hay: &[u8], class: &ScanClass) -> usize {
+    stops::find_stop(Sse::<Shuffle>::new(), hay, class)
+}
+
+/// The class scan, with AVX2: thirty-two bytes at a time, and input shorter than that by words. The dispatch gives it
+/// input of 32 bytes and more, and shorter input to the short scan, whose sixteen-byte kernel in the VEX form serves
+/// it; switching at 32 bytes was never slower than either width alone (the x86 measurement of 2026-12-19).
+#[target_feature(enable = "avx2,popcnt")]
+fn find_stop_avx2(hay: &[u8], class: &ScanClass) -> usize {
+    stops::find_stop(Avx2::new(), hay, class)
+}
+
+one_body! {
+    /// The class scan of fewer than 32 bytes, with SSSE3.
+    find_stop_short_ssse3: "ssse3",
+    /// The class scan of fewer than 32 bytes, with the SSSE3 shuffle in the VEX form that AVX2 brings, which saves the
+    /// register copies of the two-operand SSSE3 form: on an x86-64 core the sixteen-byte kernel took 7.4 ns in this
+    /// form where the SSSE3 one took 9.5 ns, at 16 bytes (the x86 measurement of 2026-12-19).
+    find_stop_short_avx2: "avx2,popcnt",
+    fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+        stops::find_stop_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
+one_body! {
+    /// The count of the bytes a class stops at among fewer than 32, with SSSE3.
+    count_stops_short_ssse3: "ssse3",
+    /// The count of the bytes a class stops at among fewer than 32, with AVX2, which also runs the SSSE3 shuffle, in
+    /// its VEX form, and POPCNT.
+    count_stops_short_avx2: "avx2,popcnt",
+    fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+        stops::count_stops_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
+one_body! {
+    /// The count of the bytes a class stops at, with SSSE3.
+    count_stops_ssse3: "ssse3",
+    /// The count of the bytes a class stops at, with SSSE3 and POPCNT, which counts a chunk's stops in one instruction.
+    count_stops_ssse3_popcnt: "ssse3,popcnt",
+    fn(hay: &[u8], class: &ScanClass) -> usize {
+        stops::count_stops(Sse::<Shuffle>::new(), hay, class)
+    }
+}
+
+/// The count of the bytes a class stops at, with AVX2.
+#[target_feature(enable = "avx2,popcnt")]
+fn count_stops_avx2(hay: &[u8], class: &ScanClass) -> usize {
+    stops::count_stops(Avx2::new(), hay, class)
+}
+
+one_body! {
+    /// The escaping kernel, with SSSE3.
+    encode_ssse3: "ssse3",
+    /// The escaping kernel, sixteen bytes at a time in the VEX form that AVX2 brings.
+    encode_avx2: "avx2,popcnt",
+    fn(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+        encoder::encode(Sse::<Shuffle>::new(), src, escapes, out)
+    }
+}
+
+/// The escape check of input of 33 to 63 bytes, with AVX2: two vectors that overlap.
+#[target_feature(enable = "avx2,popcnt")]
+fn validate_medium_avx2(bytes: &[u8]) -> Result<(), usize> {
+    validator::validate_medium(Avx2::new(), bytes)
+}
+
+/// The escape check, with AVX2.
+#[target_feature(enable = "avx2,popcnt")]
+fn validate_avx2(bytes: &[u8]) -> Result<(), usize> {
+    validator::validate(Avx2::new(), bytes)
+}
+
+/// The decoding of input that fits `N` sixteens and is shorter than 64 bytes, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn decode_small_ssse3<M: Mode, F: Stored, const N: usize>(finish: F) -> F::Answer {
+    decoder::decode_small::<_, M, F, N>(Sse::<Shuffle>::new(), finish)
+}
+
+/// The decoding of input that fits `N` sixteens and is shorter than 64 bytes, with AVX2: on 32 lanes, and what takes
+/// sixteen of them in the VEX form that AVX2 brings.
+#[target_feature(enable = "avx2,popcnt")]
+fn decode_small_avx2<M: Mode, F: Stored, const N: usize>(finish: F) -> F::Answer {
+    decoder::decode_small::<_, M, F, N>(Avx2::new(), finish)
+}
+
+/// The decoding of input of 64 bytes or more, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn decode_long_ssse3<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
+    decoder::decode_long::<_, M, F>(Sse::<Shuffle>::new(), finish, first)
+}
+
+/// The decoding of input of 64 bytes or more, with AVX2, as [`decode_small_avx2`] does it.
+#[target_feature(enable = "avx2,popcnt")]
+fn decode_long_avx2<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
+    decoder::decode_long::<_, M, F>(Avx2::new(), finish, first)
+}
+
+one_body! {
+    /// The mask of the bytes a class stops at among fewer than 32, with SSSE3.
+    stops_short_ssse3: "ssse3",
+    /// The mask of the bytes a class stops at among fewer than 32, in the VEX form that AVX2 brings.
+    stops_short_avx2: "avx2,popcnt",
+    fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+        stops::stops_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
+/// The mask of the bytes a class stops at among 32 to 63, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn stops_medium_ssse3(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    stops::stops_medium(Sse::<Shuffle>::new(), hay, ascii, high)
+}
+
+/// The mask of the bytes a class stops at among 32 to 63, with AVX2.
+#[target_feature(enable = "avx2,popcnt")]
+fn stops_medium_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    stops::stops_medium(Avx2::new(), hay, ascii, high)
+}
+
+/// The escaping of input that fills `N` sixteens into an array, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn escape_small_ssse3<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+    encoder::escape_small::<_, N, ROOM>(Sse::<Shuffle>::new(), src, stops, spelling, out)
+}
+
+/// The escaping of input that fills `N` sixteens into an array, in the VEX form that AVX2 brings.
+#[target_feature(enable = "avx2,popcnt")]
+fn escape_small_avx2<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+    encoder::escape_small::<_, N, ROOM>(Sse::<Shuffle>::new(), src, stops, spelling, out)
+}
+
+one_body! {
+    /// The escaping of at most sixteen bytes into a new string, with SSSE3.
+    #[cfg(feature = "alloc")]
+    escape_one_ssse3: "ssse3",
+    /// The escaping of at most sixteen bytes into a new string, in the VEX form that AVX2 brings.
+    #[cfg(feature = "alloc")]
+    escape_one_avx2: "avx2,popcnt",
+    fn(src: &[u8], stops: u64, spelling: Spelling) -> String {
+        encoder::escape_one(Sse::<Shuffle>::new(), src, stops, spelling)
+    }
+}
+
+one_body! {
+    /// The escaping of 17 to 63 bytes into a new string, with SSSE3.
+    #[cfg(feature = "alloc")]
+    escape_more_ssse3: "ssse3",
+    /// The escaping of 17 to 63 bytes into a new string, in the VEX form that AVX2 brings.
+    #[cfg(feature = "alloc")]
+    escape_more_avx2: "avx2,popcnt",
+    fn(src: &[u8], stops: u64, spelling: Spelling) -> String {
+        encoder::escape_more(Sse::<Shuffle>::new(), src, stops, spelling)
+    }
+}
+
+/// The SSSE3 level, whose value is the proof that the CPU runs it.
+#[derive(Clone, Copy)]
+struct WithSsse3;
+
+#[expect(clippy::unused_self, reason = "the value is the proof of the CPU's level, on which every method relies")]
+impl WithSsse3 {
+    /// [`stops_small`] at this level.
+    #[inline(always)]
+    fn stops_small(self, src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+        if src.len() < 32 {
+            feature_call!(stops_short_ssse3(src, ascii, high))
+        } else {
+            feature_call!(stops_medium_ssse3(src, ascii, high))
+        }
+    }
+
+    /// [`escape_small`] at this level.
+    #[inline(always)]
+    fn escape_small<const N: usize, const ROOM: usize>(self, src: &[u8], stops: u64, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+        feature_call!(escape_small_ssse3::<N, ROOM>(src, stops, spelling, out))
+    }
+
+    /// [`escape_to_string`] at this level.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn escape_to_string(self, src: &[u8], stops: u64, spelling: Spelling) -> String {
+        if src.len() <= 16 {
+            feature_call!(escape_one_ssse3(src, stops, spelling))
+        } else {
+            feature_call!(escape_more_ssse3(src, stops, spelling))
+        }
+    }
+
+    /// [`decode_small`] at this level.
+    #[inline(always)]
+    fn decode_small<M: Mode, F: Stored>(self, finish: F) -> F::Answer {
+        match finish.src().len() {
+            0..=16 => feature_call!(decode_small_ssse3::<M, F, 1>(finish)),
+            17..=32 => feature_call!(decode_small_ssse3::<M, F, 2>(finish)),
+            _ => feature_call!(decode_small_ssse3::<M, F, 4>(finish)),
+        }
+    }
+
+    /// [`decode_long`] at this level.
+    #[inline(always)]
+    fn decode_long<M: Mode, F: Stored>(self, finish: F, first: usize) -> F::Answer {
+        feature_call!(decode_long_ssse3::<M, F>(finish, first))
+    }
+}
+
+/// The AVX2 level, whose value is the proof that the CPU runs it.
+#[derive(Clone, Copy)]
+struct WithAvx2;
+
+impl WithAvx2 {
+    /// The level, when the CPU is known to run it. `None` says no more than that: before the first detection too.
+    ///
+    /// The operations that are inlined at their callers ask this, one load and one compare, and leave everything else,
+    /// the detection included, to one function out of line. A detection at the call site would rejoin the way of the
+    /// known level there, and what lives across it would cost every call its registers.
+    #[inline(always)]
+    fn known() -> Option<WithAvx2> {
+        known_avx2().then_some(WithAvx2)
+    }
+}
+
+#[expect(clippy::unused_self, reason = "the value is the proof of the CPU's level, on which every method relies")]
+impl WithAvx2 {
+    /// [`stops_small`] at this level.
+    #[inline(always)]
+    fn stops_small(self, src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+        if src.len() < 32 {
+            feature_call!(stops_short_avx2(src, ascii, high))
+        } else {
+            feature_call!(stops_medium_avx2(src, ascii, high))
+        }
+    }
+
+    /// [`escape_small`] at this level.
+    #[inline(always)]
+    fn escape_small<const N: usize, const ROOM: usize>(self, src: &[u8], stops: u64, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+        feature_call!(escape_small_avx2::<N, ROOM>(src, stops, spelling, out))
+    }
+
+    /// [`escape_to_string`] at this level.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn escape_to_string(self, src: &[u8], stops: u64, spelling: Spelling) -> String {
+        if src.len() <= 16 {
+            feature_call!(escape_one_avx2(src, stops, spelling))
+        } else {
+            feature_call!(escape_more_avx2(src, stops, spelling))
+        }
+    }
+
+    /// [`decode_small`] at this level.
+    #[inline(always)]
+    fn decode_small<M: Mode, F: Stored>(self, finish: F) -> F::Answer {
+        match finish.src().len() {
+            0..=16 => feature_call!(decode_small_avx2::<M, F, 1>(finish)),
+            17..=32 => feature_call!(decode_small_avx2::<M, F, 2>(finish)),
+            _ => feature_call!(decode_small_avx2::<M, F, 4>(finish)),
+        }
+    }
+
+    /// [`decode_long`] at this level.
+    #[inline(always)]
+    fn decode_long<M: Mode, F: Stored>(self, finish: F, first: usize) -> F::Answer {
+        feature_call!(decode_long_avx2::<M, F>(finish, first))
+    }
+}
+
+/// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, with SSE2.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn nothing_to_decode_sse2<M: Mode>(bytes: &[u8]) -> bool {
+    decoder::nothing_to_decode::<_, M>(Sse::<Baseline>::new(), bytes)
+}
+
+/// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, with SSE2 at every level.
+#[inline]
+pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
+    feature_call!(nothing_to_decode_sse2::<M>(bytes))
+}
+
+/// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn surely_valid_sse2(bytes: &[u8]) -> bool {
+    validator::surely_valid(Sse::<Baseline>::new(), bytes)
+}
+
+/// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check. The target enables
+/// the feature.
+#[inline]
+pub(crate) fn surely_valid(bytes: &[u8]) -> bool {
+    feature_call!(surely_valid_sse2(bytes))
+}
+
+/// Decodes the input of `finish`, shorter than 64 bytes, in mode `M`: in one call from SSSE3 on, and with SSE2 alone by
+/// the scalar loops.
+#[inline(always)]
+pub(crate) fn decode_small<M: Mode, F: Stored>(finish: F) -> F::Answer {
+    with_avx512!(return decode_small_avx512::<M, F>(finish));
+    match level() {
+        Level::Avx2 => WithAvx2.decode_small::<M, F>(finish),
+        Level::Ssse3 => WithSsse3.decode_small::<M, F>(finish),
+        Level::Sse2 => decode_small_baseline::<M, F>(finish),
+    }
+}
+
+/// Decodes `src`, shorter than 64 bytes, in mode `M`: with one call from here on a CPU known to run the AVX2 level, and
+/// by the mode's function out of line otherwise.
+///
+/// A function that answers through memory cannot end in a jump to another on x86-64, so a call of the dispatch and a
+/// call from there to the kernel take a frame each. The commonest case then skips one.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) fn decode_here<M: DecodeWhole>(src: &[u8]) -> M::Answer<'_> {
+    with_avx512!(return decode_small_avx512::<M, _>(Whole::new(src)));
+    match WithAvx2::known() {
+        Some(avx2) => avx2.decode_small::<M, _>(Whole::new(src)),
+        None => M::small(src),
+    }
+}
+
+/// Decodes the input of `finish`, 64 bytes or more, in which nothing changes before `first`, in mode `M`: in one call
+/// from SSSE3 on, and with SSE2 alone by blocks without a shuffle.
+#[inline(always)]
+pub(crate) fn decode_long<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
+    with_avx512! {
+        let finish = if avx512() {
+            return finish.in_place(first, |src: &[u8], out: &mut [u8]| feature_call!(decode_avx512::<M>(src, out)));
+        } else {
+            finish
+        };
+    }
+    match level() {
+        Level::Avx2 => WithAvx2.decode_long::<M, F>(finish, first),
+        Level::Ssse3 => WithSsse3.decode_long::<M, F>(finish, first),
+        Level::Sse2 => decode_long_baseline::<M, F>(finish, first),
+    }
+}
+
+/// [`decode_small`] at the SSE2 level, out of line, so that the scalar loops cost the other levels neither a register
+/// nor a larger frame.
+#[inline(never)]
+fn decode_small_baseline<M: Mode, F: Stored>(finish: F) -> F::Answer {
+    scalar::decode_small::<M, F>(finish)
+}
+
+/// [`decode_long`] at the SSE2 level, out of line for the same reason.
+#[inline(never)]
+fn decode_long_baseline<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
+    finish.in_place(first, decode_baseline::<M>)
+}
+
+/// The decoder of 64 bytes and more at the SSE2 level, which has no shuffle to compact with: input that is valid, or
+/// that a strict mode checks first, by blocks, and that of a lenient mode by the scalar loop.
+fn decode_baseline<M: Mode>(src: &[u8], out: &mut [u8]) -> Filled {
+    if !M::AS_VALID {
+        return scalar::decode::<M>(src, out);
+    }
+    if M::STRICT
+        && let Err(fault) = feature_call!(validate_sse2(src))
+    {
+        return Ok(Err(fault));
+    }
+    feature_call!(decode_sse2(src, out)).map(Ok)
+}
+
+/// The bytes of `src`, shorter than 64 bytes, that the class of the ASCII bytes `ascii` and the treatment `high` of
+/// non-ASCII bytes does not pass, as one bit each, or at the SSE2 level whether there are any: with one call from here
+/// on a CPU known to run the AVX2 level, and by [`stops_small_elsewhere`] otherwise.
+#[inline(always)]
+pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    with_avx512!(return stops_small_avx512(src, ascii, high));
+    match WithAvx2::known() {
+        Some(avx2) => avx2.stops_small(src, ascii, high),
+        None => stops_small_elsewhere(src, ascii, high),
+    }
+}
+
+/// [`stops_small`] at every level: vectors from SSSE3 on, a word at a time with SSE2 alone.
+#[inline(never)]
+fn stops_small_elsewhere(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    match level() {
+        Level::Avx2 => WithAvx2.stops_small(src, ascii, high),
+        Level::Ssse3 => WithSsse3.stops_small(src, ascii, high),
+        Level::Sse2 => u64::from(scalar::find_stop_words(src, &ScanClass::from_ascii(ascii, high)) != src.len()),
+    }
+}
+
+/// Escapes the bytes of `src`, which fills `N` sixteens and has fewer than 64 bytes, that `stops` marks, as `spelling`
+/// says, into `out`, and returns the length of the output: vectors from SSSE3 on, and with SSE2 alone a byte at a time,
+/// each tested by the class of the ASCII bytes `ascii` as it is written.
+pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, ascii: AsciiBits, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+    with_avx512!(return escape_small_avx512(src, stops, spelling, out));
+    match level() {
+        Level::Avx2 => WithAvx2.escape_small::<N, ROOM>(src, stops, spelling, out),
+        Level::Ssse3 => WithSsse3.escape_small::<N, ROOM>(src, stops, spelling, out),
+        Level::Sse2 => scalar::escape_small(src, ascii, spelling, out),
+    }
+}
+
+/// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into a new string: with
+/// one call from here on a CPU known to run the AVX2 level, and by [`escape_to_string_elsewhere`] otherwise.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) fn escape_to_string(src: &[u8], stops: u64, ascii: AsciiBits, spelling: Spelling) -> String {
+    match WithAvx2::known() {
+        Some(avx2) => avx2.escape_to_string(src, stops, spelling),
+        None => escape_to_string_elsewhere(src, stops, ascii, spelling),
+    }
+}
+
+/// [`escape_to_string`] at every level, as [`escape_small`] does it.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn escape_to_string_elsewhere(src: &[u8], stops: u64, ascii: AsciiBits, spelling: Spelling) -> String {
+    match level() {
+        Level::Avx2 => WithAvx2.escape_to_string(src, stops, spelling),
+        Level::Ssse3 => WithSsse3.escape_to_string(src, stops, spelling),
+        Level::Sse2 => scalar::escape_to_string(src, ascii, spelling),
+    }
+}
+
+/// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
+pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
+    with_avx512!(return find_stop_avx512(hay, class));
+    match level() {
+        Level::Avx2 => feature_call!(find_stop_avx2(hay, class)),
+        Level::Ssse3 => feature_call!(find_stop_ssse3(hay, class)),
+        Level::Sse2 => scalar::find_stop_words(hay, class),
+    }
+}
+
+/// The position of the first byte of `hay`, shorter than 32 bytes, that `class` does not pass, or the length of `hay`:
+/// with one call from here on a CPU known to run the AVX2 level, and by [`find_stop_short_elsewhere`] otherwise.
+///
+/// The class goes by value, two words and a flag in registers, so that a caller whose class is a constant need not store
+/// it for the call.
+#[inline]
+pub(crate) fn find_stop_short(hay: &[u8], class: &ScanClass) -> usize {
+    with_avx512!(return find_stop_avx512(hay, class));
+    match WithAvx2::known() {
+        Some(_) => feature_call!(find_stop_short_avx2(hay, class.ascii(), class.high())),
+        None => find_stop_short_elsewhere(hay, class.ascii(), class.high()),
+    }
+}
+
+/// [`find_stop_short`] at every level: vectors from SSSE3 on, eight bytes at a time with SSE2 alone.
+#[inline(never)]
+fn find_stop_short_elsewhere(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    match level() {
+        Level::Avx2 => feature_call!(find_stop_short_avx2(hay, ascii, high)),
+        Level::Ssse3 => feature_call!(find_stop_short_ssse3(hay, ascii, high)),
+        Level::Sse2 => scalar::find_stop_words(hay, &ScanClass::from_ascii(ascii, high)),
+    }
+}
+
+/// The number of bytes of `hay`, shorter than 32 bytes, that `class` does not pass: with one call from here on a CPU
+/// known to run the AVX2 level, and by [`count_stops_short_elsewhere`] otherwise. The class goes by value, as the short class
+/// scan's does.
+#[inline]
+pub(crate) fn count_stops_short(hay: &[u8], class: &ScanClass) -> usize {
+    with_avx512!(return count_stops_avx512(hay, class));
+    match WithAvx2::known() {
+        Some(_) => feature_call!(count_stops_short_avx2(hay, class.ascii(), class.high())),
+        None => count_stops_short_elsewhere(hay, class.ascii(), class.high()),
+    }
+}
+
+/// [`count_stops_short`] at every level: vectors from SSSE3 on, a byte at a time with SSE2 alone.
+#[inline(never)]
+fn count_stops_short_elsewhere(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    match level() {
+        Level::Avx2 => feature_call!(count_stops_short_avx2(hay, ascii, high)),
+        Level::Ssse3 => feature_call!(count_stops_short_ssse3(hay, ascii, high)),
+        Level::Sse2 => scalar::count_stops(hay, &ScanClass::from_ascii(ascii, high)),
+    }
+}
+
+/// The number of bytes of `hay` that `class` does not pass.
+pub(crate) fn count_stops(hay: &[u8], class: &ScanClass) -> usize {
+    with_avx512!(return count_stops_avx512(hay, class));
+    match level() {
+        Level::Avx2 => feature_call!(count_stops_avx2(hay, class)),
+        Level::Ssse3 if popcnt() => feature_call!(count_stops_ssse3_popcnt(hay, class)),
+        Level::Ssse3 => feature_call!(count_stops_ssse3(hay, class)),
+        Level::Sse2 => scalar::count_stops(hay, class),
+    }
+}
+
+/// Escapes `src` into `out` as `escapes` says, and returns how many bytes it read and wrote: sixteen bytes at a time
+/// from SSSE3 on, the end of the input included, and a byte at a time with SSE2 alone.
+pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+    with_avx512!(return encode_avx512(src, escapes, out));
+    match level() {
+        Level::Avx2 => feature_call!(encode_avx2(src, escapes, out)),
+        Level::Ssse3 => feature_call!(encode_ssse3(src, escapes, out)),
+        Level::Sse2 => scalar::encode(src, escapes, out),
+    }
+}
+
+/// Checks that every `%` of `bytes`, at most 32 of them, starts an escape, with SSE2 at every level.
+#[inline]
+pub(crate) fn validate_short(bytes: &[u8]) -> Result<(), usize> {
+    with_avx512!(return validate_avx512(bytes));
+    feature_call!(validate_short_sse2(bytes))
+}
+
+/// Checks that every `%` of `bytes`, 33 to 63 of them, starts an escape, with AVX2 or SSE2.
+pub(crate) fn validate_medium(bytes: &[u8]) -> Result<(), usize> {
+    with_avx512!(return validate_avx512(bytes));
+    match level() {
+        Level::Avx2 => feature_call!(validate_medium_avx2(bytes)),
+        Level::Ssse3 | Level::Sse2 => feature_call!(validate_medium_sse2(bytes)),
+    }
+}
+
+/// Checks that every `%` of `bytes` starts an escape.
+pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
+    with_avx512!(return validate_avx512(bytes));
+    match level() {
+        Level::Avx2 => feature_call!(validate_avx2(bytes)),
+        Level::Ssse3 | Level::Sse2 => feature_call!(validate_sse2(bytes)),
+    }
+}

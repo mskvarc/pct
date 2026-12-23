@@ -1,0 +1,49 @@
+name: miri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Must match the channel of fuzz/rust-toolchain.toml.
+  NIGHTLY: nightly-2026-09-25
+
+# A Dependabot pull request runs the quick check in check.yaml instead.
+jobs:
+  miri:
+    name: cargo miri test (${{ matrix.part }})
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    # AArch64, because on x86-64 `encoding_rs` detects the CPU with inline assembly, which Miri does not run.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The library tests in three parts of similar length, which together are every test once: the whole set took 43
+        # minutes on an Apple M3 Max (2026-12-20), too close to the timeout on a slower runner.
+        include:
+          - part: escaping
+            filters: "scan::tests::short_escaping scan::tests::escaping_kernels rfc3986::chunks::"
+          - part: scan
+            filters: "scan:: --skip scan::tests::short_escaping --skip scan::tests::escaping_kernels"
+          - part: rest
+            filters: "--skip scan:: --skip rfc3986::chunks::"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly with Miri
+        run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo "+$NIGHTLY" miri test --all-features --lib --locked -- ${{ matrix.filters }}
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation

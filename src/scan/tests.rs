@@ -1,0 +1,533 @@
+//! Every backend this CPU runs against the scalar reference, for every length up to three 64-byte blocks and an
+//! interesting byte at every position.
+
+use crate::{
+    HexCase,
+    hex,
+    rfc3986,
+    scan::{
+        Escapes,
+        HighBytes,
+        SMALL,
+        ScanClass,
+        backends::{count_stop_shorts, count_stops, decodes, encode_all, encode_shorts, encodes, find_stop_shorts, find_stops, scalar_decoded, validates},
+        mode::Valid,
+        room_for,
+        scalar,
+    },
+};
+use core::ops::Range;
+use std::{string::String, vec::Vec};
+
+/// Lengths to test: every one up to three blocks under Miri's budget, and past it otherwise.
+fn lengths() -> Range<usize> {
+    if cfg!(miri) { 0..40 } else { 0..200 }
+}
+
+/// A run of `len` unreserved bytes with `insert` written at `at`, cut to `len`.
+fn with_at(len: usize, at: usize, insert: &[u8]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = (0..len).map(|i| b"abcXYZ019-._~"[i % 13]).collect();
+    for (k, &byte) in insert.iter().enumerate() {
+        if let Some(slot) = bytes.get_mut(at + k) {
+            *slot = byte;
+        }
+    }
+    bytes
+}
+
+#[test]
+fn class_scans_agree_with_the_scalar_scan() {
+    let classes = [
+        rfc3986::UNRESERVED.scan_class(),
+        rfc3986::UNRESERVED.scan_class().with_high(HighBytes::Pass),
+        ScanClass::new(u128::MAX, HighBytes::Stop),
+        ScanClass::new(0, HighBytes::Pass),
+    ];
+    for class in &classes {
+        for len in lengths() {
+            for at in 0..=len {
+                for insert in [&b" "[..], b"\xC3", b"%", b"\x7F", b"\x80"] {
+                    let hay = with_at(len, at, insert);
+                    let expected = scalar::find_stop(&hay, class);
+                    for (name, find_stop) in find_stops() {
+                        assert_eq!(find_stop(&hay, class), expected, "{name} {class:?} {hay:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn class_scans_agree_on_every_byte_under_any_class() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (classes, lens): (usize, &[usize]) = if cfg!(miri) { (2, &[17, 65]) } else { (16, &[17, 33, 65, 130]) };
+    for k in 0..classes {
+        let high = if k % 2 == 0 { HighBytes::Stop } else { HighBytes::Pass };
+        let class = ScanClass::new(u128::from(next()) << 64 | u128::from(next()), high);
+        let Some(filler) = (0..=255u8).find(|&byte| class.passes(byte)) else {
+            continue;
+        };
+        for &len in lens {
+            for at in [0, 15, 16, 31, 32, 63, len - 1].into_iter().filter(|&at| at < len) {
+                for byte in 0..=255u8 {
+                    let mut hay = vec![filler; len];
+                    hay[at] = byte;
+                    let expected = scalar::find_stop(&hay, &class);
+                    for (name, find_stop) in find_stops() {
+                        assert_eq!(find_stop(&hay, &class), expected, "{name} {class:?} {byte:#x} at {at} of {len}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escape_checks_agree_with_the_scalar_check() {
+    for len in lengths() {
+        for at in 0..=len {
+            for insert in [&b"%41"[..], b"%4", b"%", b"%%41", b"%4%", b"%g1", b"%1g", b"%Ff%"] {
+                let bytes = with_at(len, at, insert);
+                let expected = scalar::validate(&bytes);
+                for (name, validate) in validates() {
+                    assert_eq!(validate(&bytes), expected, "{name} {:?}", String::from_utf8_lossy(&bytes));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decoders_agree_with_the_scalar_decoder() {
+    for len in lengths() {
+        for at in 0..=len {
+            for insert in [&b"%41"[..], b"%C3%A9", b"%25%2541", b"%ff%00%7E"] {
+                let mut bytes = with_at(len, at, insert);
+                // A cut that leaves part of an escape at the end is not valid input for a decoder.
+                while scalar::validate(&bytes).is_err() {
+                    bytes.pop();
+                }
+                let expected = scalar_decoded(&bytes);
+                for (name, decode) in decodes::<Valid>() {
+                    let mut out = Vec::new();
+                    assert_eq!(decode(&bytes, &mut out), None, "{name}");
+                    assert_eq!(out, expected, "{name} {:?}", String::from_utf8_lossy(&bytes));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decoders_of_valid_input_do_not_panic_on_input_that_is_not() {
+    // Every `%` followed by a `%`: the digits the decoders assume take lanes the length counts as past the input.
+    for len in [4, 5, 15, 16, 17, 31, 32, 40, 63, 64, 100] {
+        let bytes = vec![b'%'; len];
+        for (name, decode) in decodes::<Valid>() {
+            let mut out = Vec::new();
+            assert_eq!(decode(&bytes, &mut out), None, "{name} {len}");
+        }
+    }
+}
+
+#[test]
+fn dense_escapes_decode_across_block_boundaries() {
+    let bytes: Vec<u8> = (0..=255u8).flat_map(|byte| hex::encode_byte(byte, HexCase::Lower)).collect();
+    for start in 0..3 {
+        let slice = &bytes[start * 3..];
+        let expected = scalar_decoded(slice);
+        assert_eq!(expected.len(), 256 - start);
+        for (name, decode) in decodes::<Valid>() {
+            let mut out = Vec::new();
+            assert_eq!(decode(slice, &mut out), None, "{name}");
+            assert_eq!(out, expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn every_pair_of_bytes_after_a_percent_checks_and_decodes_like_the_scalar_scanners() {
+    let step = if cfg!(miri) { 37 } else { 1 };
+    for hi in (0..=255u8).step_by(step) {
+        for lo in (0..=255u8).step_by(step) {
+            for prefix in [0, 13, 30, 62] {
+                let mut bytes = with_at(prefix + 3 + 20, prefix, &[b'%', hi, lo]);
+                bytes.truncate(prefix + 3 + usize::from(hi % 21));
+                let expected = scalar::validate(&bytes);
+                assert_eq!(expected.is_ok(), hex::decode_pair(hi, lo).is_some(), "{hi:#x} {lo:#x}");
+                for (name, validate) in validates() {
+                    assert_eq!(validate(&bytes), expected, "{name} {hi:#x} {lo:#x} {prefix}");
+                }
+                if expected.is_ok() {
+                    let decoded = scalar_decoded(&bytes);
+                    assert!(decoded.contains(&(hex::decode_pair(hi, lo).unwrap())));
+                    for (name, decode) in decodes::<Valid>() {
+                        let mut out = Vec::new();
+                        assert_eq!(decode(&bytes, &mut out), None, "{name}");
+                        assert_eq!(out, decoded, "{name} {hi:#x} {lo:#x} {prefix}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The output of every byte of `src` by `escapes`, a byte at a time.
+fn escaped(src: &[u8], escapes: &Escapes) -> Vec<u8> {
+    src.iter()
+        .flat_map(|&byte| {
+            let [first, second, third, len] = escapes.word(byte).to_le_bytes();
+            [first, second, third].into_iter().take(usize::from(len))
+        })
+        .collect()
+}
+
+/// Classes that pass or stop the bytes the tests insert, with and without non-ASCII bytes.
+fn test_classes() -> [ScanClass; 5] {
+    [
+        rfc3986::UNRESERVED.scan_class(),
+        rfc3986::UNRESERVED.scan_class().with_high(HighBytes::Pass),
+        rfc3986::UNRESERVED.add(b'+').remove(b'~').scan_class(),
+        ScanClass::new(!(1 << b' ' | 1 << b'+' | 1 << b'%'), HighBytes::Stop),
+        ScanClass::new(0, HighBytes::Pass),
+    ]
+}
+
+#[test]
+fn short_class_scans_agree_with_the_scalar_scan() {
+    for class in &test_classes() {
+        for len in 0..32 {
+            for at in 0..=len {
+                for insert in [&b" "[..], b"\xC3", b"%", b"\x7F", b"\x80", b"  "] {
+                    let hay = with_at(len, at, insert);
+                    let expected = scalar::find_stop(&hay, class);
+                    for (name, find_stop) in find_stop_shorts() {
+                        assert_eq!(find_stop(&hay, class), expected, "{name} {class:?} {hay:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_counts_of_stops_agree_with_the_scalar_count() {
+    for class in &test_classes() {
+        for len in 0..32 {
+            for at in 0..=len {
+                for insert in [&b" "[..], b"\xC3", b"%", b"\x7F", b"\x80", b"  ", b" \xC3\xA9%"] {
+                    let hay = with_at(len, at, insert);
+                    let expected = scalar::count_stops(&hay, class);
+                    for (name, count) in count_stop_shorts() {
+                        assert_eq!(count(&hay, class), expected, "{name} {class:?} {hay:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_of_stops_agree_with_the_scalar_count() {
+    for class in &test_classes() {
+        for len in lengths() {
+            for at in 0..=len {
+                let hay = with_at(len, at, b" \xC3\xA9%");
+                let expected = scalar::count_stops(&hay, class);
+                for (name, count) in count_stops() {
+                    assert_eq!(count(&hay, class), expected, "{name} {class:?} {hay:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escaping_kernels_agree_with_the_byte_at_a_time_output() {
+    let rooms: &[usize] = if cfg!(miri) { &[64] } else { &[64, 512] };
+    for class in test_classes() {
+        for case in [HexCase::Upper, HexCase::Lower] {
+            for plus in [false, true] {
+                let escapes = Escapes::new(class, case, plus);
+                for len in lengths().step_by(3) {
+                    for at in (0..=len).step_by(if cfg!(miri) { 7 } else { 5 }) {
+                        for insert in [&b" +"[..], b"\xC3\xA9 \xFF", &[b' '; 40]] {
+                            let src = with_at(len, at, insert);
+                            let expected = escaped(&src, &escapes);
+                            for (name, encode) in encodes() {
+                                for &room in rooms {
+                                    let out = encode_all(encode, &src, &escapes, room);
+                                    assert_eq!(out, expected, "{name} {room} {class:?} {case:?} {plus} {src:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_escaping_agrees_with_the_byte_at_a_time_output_for_every_byte_in_every_lane() {
+    for class in test_classes() {
+        for case in [HexCase::Upper, HexCase::Lower] {
+            for plus in [false, true] {
+                let escapes = Escapes::new(class, case, plus);
+                for len in (0..SMALL).step_by(if cfg!(miri) { 9 } else { 1 }) {
+                    // Every byte in every lane of the first vector, fewer past it, where the lanes repeat the same code.
+                    let bytes = if cfg!(miri) {
+                        61
+                    } else if len < 16 {
+                        3
+                    } else {
+                        17
+                    };
+                    for byte in (0..=255u8).step_by(bytes) {
+                        for at in (0..len.max(1)).step_by(if cfg!(miri) { 5 } else { 1 }) {
+                            let src = with_at(len, at, &[byte, b' ', b'+']);
+                            let expected = escaped(&src, &escapes);
+                            for (name, encode_short) in encode_shorts() {
+                                let mut out = [0u8; room_for(4)];
+                                match encode_short(&src, &escapes, &mut out) {
+                                    None => assert_eq!(expected, src, "{name} {class:?} {plus} {src:?}"),
+                                    Some(written) => {
+                                        assert_ne!(expected, src, "{name} {class:?} {plus} {src:?}");
+                                        assert_eq!(out.get(..written), Some(&expected[..]), "{name} {class:?} {case:?} {plus} {src:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escaping_kernels_spell_every_byte_in_every_lane() {
+    let class = rfc3986::UNRESERVED.scan_class();
+    for case in [HexCase::Upper, HexCase::Lower] {
+        for plus in [false, true] {
+            let escapes = Escapes::new(class, case, plus);
+            for len in [5, 15, 17, 47] {
+                for byte in (0..=255u8).step_by(if cfg!(miri) { 31 } else { 1 }) {
+                    for at in 0..len {
+                        let src = with_at(len, at, &[byte]);
+                        let expected = escaped(&src, &escapes);
+                        for (name, encode) in encodes() {
+                            assert_eq!(encode_all(encode, &src, &escapes, 64), expected, "{name} {byte:#x} at {at} of {len}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn searches_agree_with_a_byte_at_a_time_search() {
+    let lens: Vec<usize> = if cfg!(miri) { vec![0, 3, 5, 9, 15, 17, 70] } else { (0..300).collect() };
+    for len in lens {
+        for at in (0..=len).step_by(if cfg!(miri) { 4 } else { 1 }) {
+            for needle in *b"%+\0\x80\xFF" {
+                // The needle alone, and after the bytes one above and one below it, which the word search must not
+                // take for it.
+                for insert in [&[needle][..], &[needle.wrapping_add(1), needle.wrapping_sub(1), needle]] {
+                    let hay = with_at(len, at, insert);
+                    let expected = hay.iter().position(|&byte| byte == needle);
+                    assert_eq!(scalar::find_byte(&hay, needle), expected, "{len} {at} {needle:#x}");
+                    if needle == b'%' {
+                        assert_eq!(scalar::find_percent(&hay), expected, "{len} {at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The one-pass modes, against the oracle, which needs `alloc`.
+#[cfg(feature = "alloc")]
+mod modes {
+    use super::{lengths, with_at};
+    use crate::{
+        HexCase,
+        hex,
+        oracle,
+        scan::{
+            backends::{decodes, scalar_decoded},
+            decode_onto,
+            mode::{Checked, Form, Lenient, Valid},
+            scalar,
+        },
+    };
+    use std::{format, string::String, vec::Vec};
+
+    /// Checks every decoder of every mode on `bytes`: the strict fault of the scalar check or the scalar decoding, the
+    /// lenient output of the oracle, and that of a form field, whose `+` becomes a space.
+    fn check_modes(bytes: &[u8], label: &str) {
+        let valid = scalar::validate(bytes);
+        let strict = if valid.is_ok() { scalar_decoded(bytes) } else { Vec::new() };
+        for (name, decode) in decodes::<Checked>() {
+            let mut out = Vec::new();
+            let fault = decode(bytes, &mut out);
+            assert_eq!(fault, valid.err(), "checked {name} {label} {:?}", String::from_utf8_lossy(bytes));
+            if fault.is_none() {
+                assert_eq!(out, strict, "checked {name} {label} {:?}", String::from_utf8_lossy(bytes));
+            }
+        }
+        let lenient = oracle::decode_lenient(bytes);
+        for (name, decode) in decodes::<Lenient>() {
+            let mut out = Vec::new();
+            assert_eq!(decode(bytes, &mut out), None, "lenient {name}");
+            assert_eq!(out, lenient, "lenient {name} {label} {:?}", String::from_utf8_lossy(bytes));
+        }
+        let mut onto = b"before".to_vec();
+        decode_onto::<Lenient>(bytes, &mut onto);
+        assert_eq!(
+            onto.strip_prefix(b"before"),
+            Some(&lenient[..]),
+            "lenient onto {label} {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+        let spaced: Vec<u8> = bytes.iter().map(|&byte| if byte == b'+' { b' ' } else { byte }).collect();
+        let field = oracle::decode_lenient(&spaced);
+        for (name, decode) in decodes::<Form>() {
+            let mut out = Vec::new();
+            assert_eq!(decode(bytes, &mut out), None, "form {name}");
+            assert_eq!(out, field, "form {name} {label} {:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    /// The inserts of the mode tests. Under Miri, those that reach every rule: a cut escape, a `%` before an escape,
+    /// `+`, and a character.
+    fn inserts() -> &'static [&'static [u8]] {
+        if cfg!(miri) {
+            &[b"%4", b"%%41", b"+%2B+", b"%C3%A9+"]
+        } else {
+            &[
+                b"%41",
+                b"%4",
+                b"%",
+                b"%%41",
+                b"%4%",
+                b"%g1",
+                b"%1g",
+                b"%Ff%",
+                b"+%2B+",
+                b"%C3%A9+",
+                b"%25%2541",
+                b"%%%",
+            ]
+        }
+    }
+
+    /// Every fifth position under Miri, whose budget the valid-mode tests above already take most of.
+    fn step() -> usize {
+        if cfg!(miri) { 5 } else { 1 }
+    }
+
+    #[test]
+    fn every_mode_decodes_like_its_reference_at_every_length_and_position() {
+        for len in lengths() {
+            for at in (0..=len).step_by(step()) {
+                for insert in inserts() {
+                    check_modes(&with_at(len, at, insert), "");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_mode_decodes_two_inserts_apart_like_its_reference() {
+        // The lengths of two to four vectors, whose escapes then lie in different ones or across two.
+        for len in (17..80).step_by(if cfg!(miri) { 13 } else { 1 }) {
+            for at in (0..len).step_by(step()) {
+                for (k, insert) in inserts().iter().enumerate() {
+                    let mut bytes = with_at(len, at, insert);
+                    let other = inserts().get((k + 5) % inserts().len()).copied().unwrap_or_default();
+                    let far = (at + 17) % len;
+                    for (i, &byte) in other.iter().enumerate() {
+                        if let Some(slot) = bytes.get_mut(far + i) {
+                            *slot = byte;
+                        }
+                    }
+                    check_modes(&bytes, "two");
+                }
+            }
+        }
+    }
+
+    /// About 1.1 KiB that decodes to over 600 bytes: the escape of every octet in both cases, with a `+` and plain
+    /// runs of up to 70 bytes between them, so that escapes and runs longer than a block cross block boundaries.
+    fn long_input() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for octet in 0..=255u8 {
+            let case = if octet % 2 == 0 { HexCase::Upper } else { HexCase::Lower };
+            bytes.extend_from_slice(&hex::encode_byte(octet, case));
+            if octet % 7 == 0 {
+                bytes.extend_from_slice(b"+ab");
+            }
+            if octet % 29 == 0 {
+                bytes.extend((0..usize::from(octet % 71)).map(|i| b"xyz.-"[i % 5]));
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn long_input_decodes_across_every_block_in_every_mode() {
+        let bytes = long_input();
+        assert!(bytes.len() > 1100 && oracle::decode_lenient(&bytes).len() > 600);
+        // Every cut of the end, so that the last block holds every length and the last escape is cut at every byte.
+        let cuts = if cfg!(miri) { 1 } else { 70 };
+        for cut in 0..cuts {
+            let bytes = &bytes[..bytes.len() - cut];
+            check_modes(bytes, &format!("cut {cut}"));
+            if scalar::validate(bytes).is_ok() {
+                let expected = scalar_decoded(bytes);
+                for (name, decode) in decodes::<Valid>() {
+                    let mut out = Vec::new();
+                    assert_eq!(decode(bytes, &mut out), None, "{name}");
+                    assert_eq!(out, expected, "valid {name} cut {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fault_in_any_block_is_found_at_its_position() {
+        let bytes = long_input();
+        // A `%` that starts no escape at every position, those at the end of a block and across two among them.
+        let step = if cfg!(miri) { 397 } else { 1 };
+        for at in (0..bytes.len()).step_by(step) {
+            for fault in [&b"%"[..], b"%g", b"%%"] {
+                let mut faulty = bytes.clone();
+                faulty.splice(at..at, fault.iter().copied());
+                check_modes(&faulty, &format!("fault at {at}"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_mode_reads_every_pair_of_bytes_after_a_percent() {
+        let step = if cfg!(miri) { 73 } else { 1 };
+        for hi in (0..=255u8).step_by(step) {
+            for lo in (0..=255u8).step_by(step) {
+                for prefix in [0, 13, 30, 62] {
+                    let mut bytes = with_at(prefix + 3 + 20, prefix, &[b'%', hi, lo]);
+                    bytes.truncate(prefix + 3 + usize::from(hi % 21));
+                    check_modes(&bytes, &format!("{hi:#x} {lo:#x} {prefix}"));
+                }
+            }
+        }
+    }
+}

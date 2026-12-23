@@ -1,0 +1,44 @@
+name: taplo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.toml"
+      - ".taplo.toml"
+      - ".github/workflows/taplo.yaml"
+  pull_request:
+    paths:
+      - "**/*.toml"
+      - ".taplo.toml"
+      - ".github/workflows/taplo.yaml"
+
+concurrency:
+  group: taplo-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# A Dependabot pull request runs the quick check in check.yaml instead.
+jobs:
+  taplo:
+    name: taplo fmt --check
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    env:
+      TAPLO_VERSION: "0.10.0"
+      # SHA-256 of taplo-linux-x86_64.gz of that release.
+      TAPLO_SHA256: "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install taplo
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --output "${RUNNER_TEMP}/taplo.gz" \
+            "https://github.com/tamasfe/taplo/releases/download/${TAPLO_VERSION}/taplo-linux-x86_64.gz"
+          echo "${TAPLO_SHA256}  ${RUNNER_TEMP}/taplo.gz" | sha256sum --check --strict
+          gunzip --stdout "${RUNNER_TEMP}/taplo.gz" > "${RUNNER_TEMP}/taplo"
+          chmod +x "${RUNNER_TEMP}/taplo"
+      - run: |
+          "${RUNNER_TEMP}/taplo" fmt --check --diff

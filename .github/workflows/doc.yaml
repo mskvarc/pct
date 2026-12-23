@@ -1,0 +1,35 @@
+name: doc
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: doc-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # docs.rs builds with --cfg docsrs, which needs nightly to mark the items behind a feature.
+  RUSTDOCFLAGS: -D warnings --cfg docsrs
+  # Must match the channel of fuzz/rust-toolchain.toml.
+  NIGHTLY: nightly-2026-09-25
+
+# A Dependabot pull request runs the quick check in check.yaml instead.
+jobs:
+  doc:
+    name: cargo doc
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo "+$NIGHTLY" doc --all-features --no-deps --locked

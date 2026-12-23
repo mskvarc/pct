@@ -1,6 +1,140 @@
 [package]
-name = "pct-v5"
-version = "0.1.0"
+name = "pct"
+version = "5.0.0"
+authors = ["Matej Škvarč <matej@skvarc.com>"]
 edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mskvarc/pct"
+documentation = "https://docs.rs/pct"
+readme = "README.md"
+description = "Percent-encoding for URIs, IRIs, URLs, HTML forms and HTTP: character sets, validated strings and RFC 8187 extended values, with SIMD scanners."
+keywords = ["percent-encoding", "url", "uri", "iri", "rfc8187"]
+categories = ["encoding", "web-programming", "no-std"]
+include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE.md", "/LICENSE-MIT.md"]
+autobenches = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Only `benches/speed.rs` uses these, and `cargo machete --with-metadata` does not count the bench target.
+[package.metadata.cargo-machete]
+ignored = ["criterion", "fluent-uri", "parse-net", "pct4"]
+
+[features]
+default = ["std"]
+# `PctBuf`, `Cow` outputs, normalization and the `form` module.
+alloc = ["serde?/alloc"]
+# Runtime CPU feature detection for the x86 kernels.
+std = ["alloc", "memchr/std", "serde?/std"]
+# RFC 8187 extended parameter values, with language tags parsed by endonym.
+rfc8187 = ["alloc", "dep:endonym"]
+# RFC 2231 MIME parameter continuations.
+rfc2231 = ["rfc8187"]
+# Legacy charsets: RFC 8187 values in other charsets and WHATWG percent-encode after encoding.
+encoding_rs = ["alloc", "dep:encoding_rs"]
+# `Serialize` and `Deserialize` for `Pct` and `PctBuf`.
+serde = ["dep:serde"]
+# Not part of the API: the checks the fuzz targets run, for the crate in `fuzz/`.
+_fuzzing = ["std", "rfc2231"]
 
 [dependencies]
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"], optional = true }
+endonym = { version = "0.2.0", default-features = false, optional = true }
+memchr = { version = "2.8.4", default-features = false }
+serde = { version = "1.0.230", default-features = false, optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+fluent-uri = "0.4.1"
+form_urlencoded = "1.2.3"
+libc = "0.2.192"
+parse-net = "0.10.0"
+pct4 = { package = "pct", version = "4.1.0" }
+percent-encoding = "2.3.2"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+sfv = "0.17.0"
+urlencoding = "2.1.3"
+urn-rs = "1.0.0"
+
+[[test]]
+name = "rfc8187"
+required-features = ["rfc8187"]
+
+[[test]]
+name = "rfc2231"
+required-features = ["rfc2231"]
+
+[[test]]
+name = "wpt"
+required-features = ["encoding_rs"]
+
+[[test]]
+name = "differential"
+required-features = ["std"]
+
+[[test]]
+name = "guard_pages"
+required-features = ["std"]
+
+[[test]]
+name = "structured_fields"
+required-features = ["std"]
+
+[[test]]
+name = "url_corpus"
+required-features = ["std"]
+
+[[example]]
+name = "content_disposition"
+required-features = ["rfc2231"]
+
+[[bench]]
+name = "speed"
+harness = false
+
+[lints.rust]
+missing_docs = "deny"
+unreachable_pub = "deny"
+# `deny` rather than `forbid`, so that the SIMD kernels and the pointer casts of `&str`, `Box`, `Rc` and `Arc` to `Pct`, and of `Box<Pct>` back, can each carry a narrow `#[expect(unsafe_code)]`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(docsrs)", "cfg(pct_force_scalar)", "cfg(pct_avx512)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+absolute_paths = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+branches_sharing_code = "warn"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cloned_instead_of_copied = "warn"
+expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+map_unwrap_or = "deny"
+missing_const_for_fn = "warn"
+missing_docs_in_private_items = "deny"
+needless_collect = "warn"
+panic = "deny"
+redundant_clone = "warn"
+string_slice = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unnecessary_self_imports = "warn"
+unreachable = "deny"
+unwrap_used = "deny"
+used_underscore_binding = "warn"
+wildcard_dependencies = "deny"
+wildcard_enum_match_arm = "deny"
+wildcard_imports = "deny"
+
+[profile.bench]
+debug = true

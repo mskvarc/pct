@@ -1,0 +1,22 @@
+# Permissive licences only, matching the crate's own MIT OR Apache-2.0.
+
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.93
+# BSD-3-Clause covers the index data of `encoding_rs`, which only the optional `encoding_rs` feature brings in.
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f9b7b3b9c71d46db9e8c480ecb062bb8f0991fd744093d6ff3a8663e46a4ae11 # shrinks to text = "€%00%00%00%00%00%00%00%00%00%00"
+cc 46e963529d1fbbc815f9d39884c8799f573777df208ad3b5802acbe698a3b14d # shrinks to text = "%00%00%00%00%00%00%00%00%00%00%00%00%00%00%C2%A1"
+cc ee45cb44ed61ed0148b18902e8007f75823e28bd30e6ed33b120ca19d1e83b5c # shrinks to text = "%%%%%%%%%%\u{80}€€\u{80}😀ge¡0e€", set = Set { ascii: "025-8:;?@DEHIMOQSVYZ\\^-`beg-lnsuxz{}~", non_ascii: Keep }, case = Upper
+cc 988eeb8f29fd8c80c6accf9f4c83833de55b9b7b79a6340baed3a25e094cfb85 # shrinks to text = "%\u{80}%€𐀀%€%%%¡𐀀%%%𐀀%\"", encoder = Encoder { set: Set { ascii: "\0-\t\u{b}\u{c}\u{e}-!#$&-\u{7f}", non_ascii: Keep }, case: Upper, percent: Keep, space: FromSet, .. }

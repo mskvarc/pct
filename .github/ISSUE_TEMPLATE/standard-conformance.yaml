@@ -1,0 +1,51 @@
+name: Standard Conformance
+description: Report a place where the crate does not follow RFC 3986, RFC 3987, RFC 8141, the WHATWG URL Standard, RFC 8187, RFC 2231, RFC 9651 or RFC 9110.
+labels: ["bug", "conformance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The crate implements the percent-encoding of RFC 3986 and RFC 3987 and the mappings between IRIs and URIs, the URN components of RFC 8141, the percent-encode sets, percent-decoding and `application/x-www-form-urlencoded` of the WHATWG URL Standard, the extended parameter values of RFC 8187, the continuations of RFC 2231, the Display Strings of RFC 9651 and the tokens of RFC 9110. Behaviour these documents do not define is a feature request.
+
+        If another library encodes or decodes text differently, check the text of the standard first. The crate follows the standard, not other implementations.
+  - type: input
+    id: section
+    attributes:
+      label: Section
+      description: The standard and the section the crate does not follow.
+      placeholder: "RFC 3986 section 2.1"
+    validations:
+      required: true
+  - type: textarea
+    id: standard
+    attributes:
+      label: What the standard says
+      description: Quote the text that requires the behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: What the crate does
+      description: The code, and the output or error that shows the difference.
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: dependency
+    attributes:
+      label: Dependency line
+      description: The `pct` line from your `Cargo.toml`.
+      placeholder: 'pct = "5.0.0"'
+      render: toml
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
+        - label: This is about what the standard says, not about how another library behaves.
+          required: true

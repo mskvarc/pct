@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a panic, a wrong result, a compile error, or text the crate encodes, decodes, validates, normalizes or compares incorrectly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search the existing issues first, in case this is already reported.
+
+        Do not use this form for a security vulnerability. Report it privately, following the [security policy](https://github.com/mskvarc/pct/security/policy).
+
+        If the crate works as designed but the design disagrees with a standard, use the Standard Conformance form.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: What went wrong, with the exact error, panic message or compiler output.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: The smallest program that shows the problem, with the text or bytes it reads.
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: dependency
+    attributes:
+      label: Dependency line
+      description: The `pct` line from your `Cargo.toml`, so the version and the enabled features are both visible.
+      placeholder: 'pct = { version = "5.0.0", features = ["rfc8187"] }'
+      render: toml
+    validations:
+      required: true
+  - type: input
+    id: rustc
+    attributes:
+      label: Rust version
+      description: The output of `rustc --version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Target
+      description: The target and any `RUSTFLAGS`, such as `-C target-cpu=native` or `--cfg pct_force_scalar`. The SIMD kernels differ by CPU, so a wrong result can depend on them.
+      placeholder: x86_64-unknown-linux-gnu
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: "This is not a security vulnerability. Vulnerabilities are reported privately, following the [security policy](https://github.com/mskvarc/pct/security/policy)."
+          required: true
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true

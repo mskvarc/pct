@@ -1,0 +1,87 @@
+[package]
+name = "pct-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+pct = { path = "..", features = ["_fuzzing", "encoding_rs", "serde"] }
+# The format the `strings` target sends `Pct` and `PctBuf` through. A dependency, not a dev-dependency, because the
+# targets are binaries, which do not see dev-dependencies.
+serde_json = "1.0.157"
+
+[[bin]]
+name = "scanners"
+path = "fuzz_targets/scanners.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strings"
+path = "fuzz_targets/strings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_formats"
+path = "fuzz_targets/text_formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parameters"
+path = "fuzz_targets/parameters.rs"
+test = false
+doc = false
+bench = false
+
+# The package's lints, so the targets meet the rules of the code they test. The package's own cfgs never reach this
+# crate, so unexpected_cfgs lists none.
+[lints.rust]
+missing_docs = "deny"
+unreachable_pub = "deny"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
+unexpected_cfgs = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+absolute_paths = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+branches_sharing_code = "warn"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cloned_instead_of_copied = "warn"
+expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+map_unwrap_or = "deny"
+missing_const_for_fn = "warn"
+missing_docs_in_private_items = "deny"
+needless_collect = "warn"
+panic = "deny"
+redundant_clone = "warn"
+string_slice = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unnecessary_self_imports = "warn"
+unreachable = "deny"
+unwrap_used = "deny"
+used_underscore_binding = "warn"
+wildcard_dependencies = "deny"
+wildcard_enum_match_arm = "deny"
+wildcard_imports = "deny"
+
+# The fuzz crate is not a member of the package's build; it has its own lock file and nightly toolchain.
+[workspace]

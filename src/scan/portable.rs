@@ -1,0 +1,131 @@
+//! The portable backend, for targets without a vector backend, for Miri and under `--cfg pct_force_scalar`: the
+//! word-at-a-time class scan, and validation, escaping and decoding a byte or a run at a time.
+
+#[cfg(feature = "alloc")]
+use crate::scan::DecodeWhole;
+#[cfg(any(test, feature = "_fuzzing"))]
+use crate::scan::backends::{CountStops, Decode, FindStop, Variants};
+use crate::scan::{AsciiBits, Escapes, Finish, HighBytes, ScanClass, Spelling, mode::Mode, scalar};
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(any(test, feature = "_fuzzing"))]
+use alloc::vec::Vec;
+
+/// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
+pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
+    scalar::find_stop_words(hay, class)
+}
+
+/// The position of the first byte of `hay`, shorter than [`SHORT`](crate::scan::SHORT) bytes, that `class` does not
+/// pass, or the length of `hay`.
+#[inline]
+pub(crate) fn find_stop_short(hay: &[u8], class: &ScanClass) -> usize {
+    scalar::find_stop_words(hay, class)
+}
+
+/// The number of bytes of `hay` that `class` does not pass.
+pub(crate) fn count_stops(hay: &[u8], class: &ScanClass) -> usize {
+    scalar::count_stops(hay, class)
+}
+
+/// The number of bytes of `hay`, shorter than [`SHORT`](crate::scan::SHORT) bytes, that `class` does not pass.
+#[inline]
+pub(crate) fn count_stops_short(hay: &[u8], class: &ScanClass) -> usize {
+    scalar::count_stops(hay, class)
+}
+
+/// Whether the class of the ASCII bytes `ascii` and the treatment `high` of non-ASCII bytes stops at a byte of `src`,
+/// shorter than [`SMALL`](crate::scan::SMALL) bytes, as a number that is not 0.
+#[inline]
+pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    u64::from(scalar::find_stop_words(src, &ScanClass::from_ascii(ascii, high)) != src.len())
+}
+
+/// Escapes `src` into `out` as `escapes` says, a byte at a time.
+pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+    scalar::encode(src, escapes, out)
+}
+
+/// Escapes the bytes of `src`, shorter than [`SMALL`](crate::scan::SMALL) bytes, that the class of the ASCII bytes
+/// `ascii` does not pass, as `spelling` says, into `out`, a byte at a time, and returns the length of the output.
+#[inline]
+pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], _stops: u64, ascii: AsciiBits, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
+    scalar::escape_small(src, ascii, spelling, out)
+}
+
+/// [`escape_small`] into a new string.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn escape_to_string(src: &[u8], _stops: u64, ascii: AsciiBits, spelling: Spelling) -> String {
+    scalar::escape_to_string(src, ascii, spelling)
+}
+
+/// Whether the escapes of `bytes`, at most 32 of them, are all valid: the full check, which costs little more here than
+/// the search for a `%` that it would repeat.
+#[inline]
+pub(crate) fn surely_valid(bytes: &[u8]) -> bool {
+    scalar::validate_short(bytes).is_ok()
+}
+
+/// Checks that every `%` of `bytes`, at most 32 of them, starts an escape.
+#[inline]
+pub(crate) fn validate_short(bytes: &[u8]) -> Result<(), usize> {
+    scalar::validate_short(bytes)
+}
+
+/// Checks that every `%` of `bytes`, 33 to 63 of them, starts an escape.
+pub(crate) fn validate_medium(bytes: &[u8]) -> Result<(), usize> {
+    scalar::validate_short(bytes)
+}
+
+/// Checks that every `%` of `bytes` starts an escape.
+pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
+    scalar::validate(bytes)
+}
+
+/// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at.
+#[inline]
+pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
+    if M::PLUS {
+        !bytes.iter().any(|&byte| matches!(byte, b'%' | b'+'))
+    } else {
+        scalar::find_percent(bytes).is_none()
+    }
+}
+
+/// Decodes `src`, shorter than [`SMALL`](crate::scan::SMALL) bytes, in mode `M`: by its function out of line.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn decode_here<M: DecodeWhole>(src: &[u8]) -> M::Answer<'_> {
+    M::small(src)
+}
+
+/// Decodes the input of `finish`, shorter than [`SMALL`](crate::scan::SMALL) bytes, in mode `M` by runs between escapes.
+#[inline]
+pub(crate) fn decode_small<M: Mode, F: Finish>(finish: F) -> F::Answer {
+    scalar::decode_small::<M, F>(finish)
+}
+
+/// Decodes the input of `finish`, [`SMALL`](crate::scan::SMALL) bytes or more, in which nothing changes before `first`,
+/// in mode `M` by runs between escapes.
+#[inline]
+pub(crate) fn decode_long<M: Mode, F: Finish>(finish: F, first: usize) -> F::Answer {
+    finish.in_place(first, scalar::decode::<M>)
+}
+
+/// The short scans, which the dispatch reaches only below 32 bytes, as every backend lists its own, for the tests and
+/// fuzz targets that compare backends; no other entry point beside the dispatch, which is this backend.
+#[cfg(any(test, feature = "_fuzzing"))]
+pub(crate) fn variants() -> Variants {
+    Variants {
+        find_stop_shorts: Vec::from([("portable", find_stop_short as FindStop)]),
+        count_stop_shorts: Vec::from([("portable", count_stops_short as CountStops)]),
+        ..Variants::default()
+    }
+}
+
+/// No decoder beside the dispatch, which is this backend.
+#[cfg(any(test, feature = "_fuzzing"))]
+pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
+    Vec::new()
+}

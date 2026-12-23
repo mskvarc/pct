@@ -1,0 +1,116 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+# A Dependabot pull request runs the quick check in check.yaml instead.
+jobs:
+  test:
+    name: cargo test (${{ matrix.name }})
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            runs-on: ubuntu-24.04
+          - name: x86_64-v3
+            runs-on: ubuntu-24.04
+            rustflags: -C target-cpu=x86-64-v3
+          - name: aarch64
+            runs-on: ubuntu-24.04-arm
+          - name: macos
+            runs-on: macos-15
+          - name: windows
+            runs-on: windows-2025
+          - name: scalar
+            runs-on: ubuntu-24.04
+            rustflags: --cfg pct_force_scalar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --all-features --locked
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      # No features, the build every no_std caller starts from, and serde without alloc.
+      - run: cargo test --no-default-features --lib --locked
+      - run: cargo test --no-default-features --features serde --lib --locked
+
+  cross:
+    name: cargo test (${{ matrix.target }})
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # s390x is big-endian, so it runs the word-at-a-time scan on the other byte order.
+        target: [i686-unknown-linux-gnu, s390x-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1
+        with:
+          target: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --all-features --lib --tests --locked
+
+  wasm:
+    name: cargo test (${{ matrix.name }})
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: wasm32-wasip1
+            rustflags: ""
+          - name: wasm32-wasip1-simd128
+            rustflags: -C target-feature=+simd128
+    env:
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir /
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned toolchain and the target
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-wasip1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: wasmtime
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --all-features --lib --tests --target wasm32-wasip1 --locked
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
