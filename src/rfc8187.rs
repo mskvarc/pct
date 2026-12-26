@@ -53,9 +53,7 @@
 //! # Choosing between `name` and `name*`
 //!
 //! [`prefer`] applies RFC 8187 section 4.2, RFC 6266 section 4.3 and RFC 8288 section 3.4.2: the extended value wins
-//! when it parses and decodes. The other rules need the whole header field and stay with its parser: a bad `name*` must
-//! not fail the whole field, a repeated `title*` keeps the first (RFC 8288 section 3.4.1), and `username` with
-//! `username*` is an error (RFC 7616 section 3.4).
+//! when it parses and decodes. A bad `name*` must not fail the whole header field, which is up to the field's parser.
 //!
 //! Which parameters have an extended form is up to each header field (section 4), such as `filename` of
 //! `Content-Disposition` and `title` of `Link`. The parameters of a media type have none, so `boundary*` and `charset*`
