@@ -4,4 +4,5 @@
 /fuzz/artifacts
 /fuzz/coverage
 /tests/corpus/urls
+/tests/corpus/forms
 .DS_Store

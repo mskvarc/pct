@@ -84,6 +84,10 @@ name = "form_serde"
 required-features = ["serde", "std"]
 
 [[test]]
+name = "form_vectors"
+required-features = ["serde", "std"]
+
+[[test]]
 name = "guard_pages"
 required-features = ["std"]
 
@@ -93,7 +97,7 @@ required-features = ["std"]
 
 [[test]]
 name = "url_corpus"
-required-features = ["std"]
+required-features = ["serde", "std"]
 
 [[example]]
 name = "content_disposition"

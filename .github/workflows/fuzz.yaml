@@ -58,5 +58,12 @@ jobs:
           workspaces: fuzz
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The inputs that the fuzzers of other parsers found, where cargo-fuzz looks for the corpus of the target.
+      - name: Fetch the seeds
+        if: matrix.target == 'text_formats'
+        run: |
+          python3 -I tests/corpus/fetch-forms.py fuzz
+          mkdir -p fuzz/corpus
+          cp -R tests/corpus/forms/fuzz fuzz/corpus/text_formats
       # The prebuilt cargo-fuzz is a musl binary and would build for musl, which the sanitizer does not support.
       - run: cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=120 -max_len=4096

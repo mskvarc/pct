@@ -67,7 +67,7 @@ Each check below runs in CI and must pass with no warnings. The commands use the
 | Licences, advisories, bans and sources | `cargo deny check` |
 | Unused dependencies | `cargo machete --with-metadata` |
 
-CI also runs the tests on i686, on big-endian s390x, on AArch64, macOS and Windows, and at `x86-64-v3`; checks that every intrinsic inlines; runs the corpus of real-world URLs; and runs each fuzz target for two minutes.
+CI also runs the tests on i686, on big-endian s390x, on AArch64, macOS and Windows, and at `x86-64-v3`; checks that every intrinsic inlines; runs the corpus of real-world URLs and forms; and runs each fuzz target for two minutes.
 
 The lint levels in `Cargo.toml`, `fuzz/Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `.taplo.toml` and `deny.toml` are project policy. Fix the code, not the lint. Do not lower a level or add `#[allow(...)]` or `#[expect(...)]`. If you think a lint is wrong for one specific case, say why in the pull request.
 
