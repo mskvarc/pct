@@ -16,6 +16,10 @@
 
 - bump rust-toolchain to 1.101.0
 
+#### 👷 CI
+
+- bump taiki-e/install-action from 2.91.5 to 2.91.6
+
 #### 🧹 Chores
 
 - update dependencies
