@@ -1,5 +1,5 @@
 # Stable, so the published crate never depends on a nightly-only behaviour. rustfmt, the docs.rs build of the docs,
 # Miri and the fuzz targets run on the nightly that fuzz/rust-toolchain.toml pins.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["clippy"]
