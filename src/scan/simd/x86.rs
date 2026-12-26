@@ -80,11 +80,11 @@ macro_rules! one_body {
 #[cfg(all(target_arch = "x86_64", pct_avx512, feature = "std"))]
 mod avx512;
 mod baseline;
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 mod variants;
 mod vector;
 
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) use crate::scan::simd::x86::variants::{decodes, variants};
 use crate::scan::{
     AsciiBits,

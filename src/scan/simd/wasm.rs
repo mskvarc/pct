@@ -25,14 +25,14 @@ use crate::scan::{
         vector::{BIT, DecodeLanes, Expand, Lookup, Vector, Words},
     },
 };
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
     backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, short_check, spelled_small},
     room_for,
 };
 #[cfg(feature = "alloc")]
 use alloc::string::String;
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 use alloc::vec::Vec;
 use core::arch::wasm32::{
     i8x16_shuffle,
@@ -416,7 +416,7 @@ pub(crate) fn decode_long<M: Mode, F: Stored>(finish: F, first: usize) -> F::Ans
 }
 
 /// Each entry point of the backend beside the dispatch, for the tests and fuzz targets that compare backends.
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) fn variants() -> Variants {
     let small: EncodeShort = |src, escapes, out| {
         spelled_small(src, escapes, out, stops_small, |src, stops, ascii, spelling, out| {
@@ -445,7 +445,7 @@ pub(crate) fn variants() -> Variants {
 }
 
 /// No decoder beside the dispatch, which has one level here.
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
     Vec::new()
 }

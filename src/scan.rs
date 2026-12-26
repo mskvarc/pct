@@ -52,7 +52,7 @@ macro_rules! by_sixteens {
 }
 pub(crate) use by_sixteens;
 
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) mod backends;
 mod class;
 mod escapes;

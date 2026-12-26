@@ -40,6 +40,9 @@ jobs:
           - name: scalar
             args: --all-features --lib --tests
             rustflags: --cfg pct_force_scalar
+          - name: fuzzing
+            args: --all-features --lib
+            rustflags: --cfg pct_fuzzing
           - name: wasm-simd128
             args: --all-features --lib --tests --target wasm32-wasip1
             rustflags: -C target-feature=+simd128

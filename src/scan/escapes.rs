@@ -103,7 +103,7 @@ impl Escapes {
 
     /// The ASCII bytes of the class and the rest of the escaping, as the escaping of short input takes them, for the
     /// tests that give it the escapings they build.
-    #[cfg(any(test, feature = "_fuzzing"))]
+    #[cfg(any(test, pct_fuzzing))]
     pub(crate) const fn short(&self) -> (AsciiBits, Spelling) {
         (self.class.ascii(), self.spelling)
     }

@@ -1,5 +1,5 @@
-//! The checks of the fuzz targets, compiled only with the private `_fuzzing` feature: each fast path against the
-//! oracle, the scalar scanners or itself, panicking at the first difference. Not part of the API.
+//! The checks of the fuzz targets, compiled only with `--cfg pct_fuzzing`: each fast path against the oracle, the
+//! scalar scanners or itself, panicking at the first difference. Not part of the API.
 
 use crate::{
     Encoder,

@@ -54,8 +54,8 @@ Each check below runs in CI and must pass with no warnings. The commands use the
 | Format | `cargo +nightly-2026-09-25 fmt --all --check`, and again with `--manifest-path fuzz/Cargo.toml` for the fuzz workspace |
 | TOML format | `taplo fmt --check` |
 | Clippy | `cargo clippy --all-features --all-targets --locked -- -D warnings` |
-| Clippy per build | `cargo clippy --no-default-features --lib --tests --locked -- -D warnings`, then with `--features alloc` and with `--features serde`; with `--all-features --lib --tests` under `RUSTFLAGS="--cfg pct_force_scalar"`; and with `--all-features --lib --tests --target wasm32-wasip1` under `RUSTFLAGS="-C target-feature=+simd128"` |
-| Fuzz targets | `cargo +nightly-2026-09-25 clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings`, under a copy of the crate's lints |
+| Clippy per build | `cargo clippy --no-default-features --lib --tests --locked -- -D warnings`, then with `--features alloc` and with `--features serde`; with `--all-features --lib --tests` under `RUSTFLAGS="--cfg pct_force_scalar"`; with `--all-features --lib` under `RUSTFLAGS="--cfg pct_fuzzing"`; and with `--all-features --lib --tests --target wasm32-wasip1` under `RUSTFLAGS="-C target-feature=+simd128"` |
+| Fuzz targets | `RUSTFLAGS="--cfg pct_fuzzing" cargo +nightly-2026-09-25 clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings`, under a copy of the crate's lints |
 | Tests | `cargo test --all-features --locked`, once more under `RUSTFLAGS="--cfg pct_force_scalar"`; `cargo test --no-default-features --lib --locked`; and `cargo test --no-default-features --features serde --lib --locked` |
 | WebAssembly | `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir /" cargo test --all-features --lib --tests --target wasm32-wasip1 --locked`, with and without `RUSTFLAGS="-C target-feature=+simd128"` |
 | Miri | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly-2026-09-25 miri test --all-features --lib --locked`, which took 43 minutes on an Apple M3 Max; CI runs it in three parts on AArch64, since `encoding_rs` needs inline assembly on x86-64 that Miri does not run |
@@ -77,7 +77,7 @@ The lint levels in `Cargo.toml`, `fuzz/Cargo.toml`, `clippy.toml`, `rustfmt.toml
 - Every behaviour a standard defines is tested against that standard's own examples where it gives them, with the section cited, and against the conformance suites in `tests/corpus/`, whose sources and licences [tests/corpus/sources.md](tests/corpus/sources.md) records.
 - Every rejection the crate promises has a test that matches on the error kind.
 - Every fast path is tested against the transcription of the specifications in `src/oracle`, and every SIMD kernel against the portable path. A property test that fails writes its case to `proptest-regressions/`, which is committed.
-- The fuzz targets live in `fuzz/`, a cargo workspace of its own that builds on nightly: `cargo +nightly-2026-09-25 fuzz run <target>`, for `scanners`, `strings`, `text_formats` and `parameters`. A change to a scanner, an encoder or a decoder runs the fuzz targets it reaches for a few minutes.
+- The fuzz targets live in `fuzz/`, a cargo workspace of its own that builds on nightly: `RUSTFLAGS="--cfg pct_fuzzing" cargo +nightly-2026-09-25 fuzz run <target>`, for `scanners`, `strings`, `text_formats` and `parameters`. A change to a scanner, an encoder or a decoder runs the fuzz targets it reaches for a few minutes.
 - The benchmarks are in `benches/speed.rs`: `cargo bench --all-features --bench speed`, and the rows of real-world URLs need `tests/corpus/fetch-urls.sh` first. A change meant to make something faster shows a benchmark before and after it.
 
 ## Dependencies

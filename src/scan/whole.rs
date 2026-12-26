@@ -115,7 +115,7 @@ pub(crate) trait Decoded<'a> {
     /// The `%` at `at` starts no escape, which only a strict mode reports.
     fn fault(at: usize) -> Self;
     /// The answer in the form that holds any, for the tests.
-    #[cfg(any(test, feature = "_fuzzing"))]
+    #[cfg(any(test, pct_fuzzing))]
     fn into_result(self) -> Result<Cow<'a, [u8]>, Error>;
 }
 
@@ -136,7 +136,7 @@ impl<'a> Decoded<'a> for Cow<'a, [u8]> {
         Cow::Borrowed(&[])
     }
 
-    #[cfg(any(test, feature = "_fuzzing"))]
+    #[cfg(any(test, pct_fuzzing))]
     fn into_result(self) -> Result<Cow<'a, [u8]>, Error> {
         Ok(self)
     }
@@ -158,7 +158,7 @@ impl<'a> Decoded<'a> for Result<Cow<'a, [u8]>, Error> {
         Err(Error::new(ErrorKind::InvalidEscape, at))
     }
 
-    #[cfg(any(test, feature = "_fuzzing"))]
+    #[cfg(any(test, pct_fuzzing))]
     fn into_result(self) -> Result<Cow<'a, [u8]>, Error> {
         self
     }

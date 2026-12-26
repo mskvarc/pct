@@ -3,12 +3,12 @@
 
 #[cfg(feature = "alloc")]
 use crate::scan::DecodeWhole;
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 use crate::scan::backends::{CountStops, Decode, FindStop, Variants};
 use crate::scan::{AsciiBits, Escapes, Finish, HighBytes, ScanClass, Spelling, mode::Mode, scalar};
 #[cfg(feature = "alloc")]
 use alloc::string::String;
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 use alloc::vec::Vec;
 
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
@@ -115,7 +115,7 @@ pub(crate) fn decode_long<M: Mode, F: Finish>(finish: F, first: usize) -> F::Ans
 
 /// The short scans, which the dispatch reaches only below 32 bytes, as every backend lists its own, for the tests and
 /// fuzz targets that compare backends; no other entry point beside the dispatch, which is this backend.
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) fn variants() -> Variants {
     Variants {
         find_stop_shorts: Vec::from([("portable", find_stop_short as FindStop)]),
@@ -125,7 +125,7 @@ pub(crate) fn variants() -> Variants {
 }
 
 /// No decoder beside the dispatch, which is this backend.
-#[cfg(any(test, feature = "_fuzzing"))]
+#[cfg(any(test, pct_fuzzing))]
 pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
     Vec::new()
 }

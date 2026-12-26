@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-pct = { path = "..", features = ["_fuzzing", "encoding_rs", "serde"] }
+# The checks the targets call are in its `fuzzing` module, which only `--cfg pct_fuzzing` compiles.
+pct = { path = "..", features = ["encoding_rs", "rfc2231", "serde"] }
 # The format the `strings` target sends `Pct` and `PctBuf` through. A dependency, not a dev-dependency, because the
 # targets are binaries, which do not see dev-dependencies.
 serde_json = "1.0.157"

@@ -36,8 +36,6 @@ rfc2231 = ["rfc8187"]
 encoding_rs = ["alloc", "dep:encoding_rs"]
 # `Serialize` and `Deserialize` for `Pct` and `PctBuf`.
 serde = ["dep:serde"]
-# Not part of the API: the checks the fuzz targets run, for the crate in `fuzz/`.
-_fuzzing = ["std", "rfc2231"]
 
 [dependencies]
 encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"], optional = true }
@@ -103,7 +101,7 @@ unreachable_pub = "deny"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_qualifications = "deny"
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(docsrs)", "cfg(pct_force_scalar)", "cfg(pct_avx512)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(docsrs)", "cfg(pct_force_scalar)", "cfg(pct_avx512)", "cfg(pct_fuzzing)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

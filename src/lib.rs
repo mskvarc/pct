@@ -66,12 +66,12 @@ mod equivalence;
 mod error;
 #[cfg(feature = "alloc")]
 pub mod form;
-#[cfg(feature = "_fuzzing")]
+#[cfg(pct_fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod hex;
 pub mod http;
-#[cfg(all(any(test, feature = "_fuzzing"), feature = "alloc"))]
+#[cfg(all(any(test, pct_fuzzing), feature = "alloc"))]
 mod oracle;
 mod pct;
 #[cfg(feature = "rfc2231")]
