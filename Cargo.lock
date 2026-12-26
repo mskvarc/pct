@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "pct"
-version = "5.0.1"
+version = "5.1.0"
 dependencies = [
  "criterion",
  "encoding_rs",

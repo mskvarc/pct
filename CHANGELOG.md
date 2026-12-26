@@ -1,5 +1,45 @@
 # Changelog
 
+## [5.1.0](https://github.com/mskvarc/pct/compare/v5.0.1...v5.1.0) - 2026-12-26
+
+### Highlights
+
+`pct` 5.1 reads query strings and HTML forms straight into your own types. Turn on the `serde` feature and call `form::from_str`.
+
+```rust
+use pct::form;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Search {
+    q: String,
+    page: Option<u32>,
+    #[serde(default)]
+    tag: Vec<String>,
+}
+
+let search: Search = form::from_str("q=rust+%26+simd&page=2&tag=fast&tag=no_std")?;
+```
+
+### Changes
+
+#### 🚀 Features
+
+- **form:** read repeated names as lists
+- **form:** deserialize forms with serde
+
+#### ⚡ Performance
+
+- **form:** split forms with byte masks
+
+#### 📚 Documentation
+
+- improve crate description
+
+#### 🧪 Tests
+
+- **form:** check forms against real and hostile corpora
+
 ## [5.0.1](https://github.com/mskvarc/pct/compare/v5.0.0...v5.0.1) - 2026-12-26
 
 ### Changes
