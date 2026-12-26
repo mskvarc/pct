@@ -1,5 +1,25 @@
 # Changelog
 
+## [5.0.1](https://github.com/mskvarc/pct/compare/v5.0.0...v5.0.1) - 2026-12-26
+
+### Changes
+
+#### 🔧 Refactor
+
+- replace `_fuzzing` feature with a cfg
+
+#### 📚 Documentation
+
+- **rfc8187:** remove rules of header parsers
+
+#### 📦 Dependencies
+
+- bump rust-toolchain to 1.101.0
+
+#### 🧹 Chores
+
+- update dependencies
+
 ## [5.0.0](https://github.com/mskvarc/pct/releases/tag/v5.0.0) - 2026-12-23
 
 ### Highlights
