@@ -1,5 +1,6 @@
 //! Typed reading of forms against `serde_urlencoded` 0.7.1 on generated forms, which must read to the same values and
-//! fail with the same messages, and `serde_path_to_error` naming the member that does not read.
+//! fail with the same messages, lists against the pairs of `form::parse`, and `serde_path_to_error` naming the member
+//! that does not read.
 
 use pct::form::{self, Deserializer};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -107,6 +108,17 @@ struct Page {
     offset: Option<String>,
 }
 
+/// A query whose members are lists, which skips the names it does not know.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Listed {
+    /// A list of text.
+    #[serde(default)]
+    n: Vec<String>,
+    /// Another list of text.
+    #[serde(default)]
+    q: Vec<String>,
+}
+
 /// Generated forms: `count` strings of up to five sequences. A sequence is a name and a value joined by `=`, or now
 /// and then a name alone, and the sequences are joined by `&`, now and then by two.
 fn forms(count: usize) -> impl Iterator<Item = String> {
@@ -175,6 +187,34 @@ fn typed_reading_agrees_with_serde_urlencoded() {
 }
 
 #[test]
+fn lists_hold_the_values_of_each_name_in_order() {
+    const FORMS: usize = 20_000;
+    let mut longest = 0;
+    for form in forms(FORMS) {
+        // Without the second byte of each `é`, the form is not UTF-8.
+        let broken: Vec<u8> = form.bytes().filter(|&byte| byte != 0xA9).collect();
+        for input in [form.as_bytes(), &broken] {
+            let mut lists = BTreeMap::<String, Vec<String>>::new();
+            for (name, value) in form::parse(input) {
+                lists
+                    .entry(name.decode_utf8_lossy().into_owned())
+                    .or_default()
+                    .push(value.decode_utf8_lossy().into_owned());
+            }
+            assert_eq!(form::from_bytes(input).as_ref(), Ok(&lists), "{}", input.escape_ascii());
+            let listed = Listed {
+                n: lists.get("n").cloned().unwrap_or_default(),
+                q: lists.get("q").cloned().unwrap_or_default(),
+            };
+            assert_eq!(form::from_bytes(input), Ok(listed), "{}", input.escape_ascii());
+            longest = longest.max(lists.values().map(Vec::len).max().unwrap_or(0));
+        }
+    }
+    // Some name comes three times or more in some form.
+    assert!(longest >= 3, "{longest}");
+}
+
+#[test]
 fn a_path_tracker_names_the_member_that_does_not_read() {
     let pairs = form::parse("q=a&n=abc&exact=true");
     let error = serde_path_to_error::deserialize::<_, Strict>(Deserializer::new(pairs)).unwrap_err();
@@ -185,4 +225,8 @@ fn a_path_tracker_names_the_member_that_does_not_read() {
     let error = serde_path_to_error::deserialize::<_, Grouped>(Deserializer::new(pairs)).unwrap_err();
     assert_eq!(error.path().to_string(), "exact");
     assert_eq!(error.inner().to_string(), "provided string was not `true` or `false`");
+    let pairs = form::parse("x=1&q=a&x=1e3&x=one");
+    let error = serde_path_to_error::deserialize::<_, BTreeMap<String, Vec<f64>>>(Deserializer::new(pairs)).unwrap_err();
+    assert_eq!(error.path().to_string(), "x[2]");
+    assert_eq!(error.inner().to_string(), "invalid float literal");
 }

@@ -8,7 +8,8 @@
 //!
 //! With the `serde` feature, [`from_str`] and [`from_bytes`] read a form into a typed value, [`Deserializer`] reads any
 //! sequence of pairs, and a [`Field`] is the serde deserializer of its own name or value, so typed reading sees the
-//! pairs and the text that [`parse`] gives. The [`Serializer`] is not serde's: it writes pairs, not structs.
+//! pairs and the text that [`parse`] gives. A member that is a list takes the value of every pair that has its name.
+//! The [`Serializer`] is not serde's: it writes pairs, not structs.
 //!
 //! ```
 //! use pct::form;

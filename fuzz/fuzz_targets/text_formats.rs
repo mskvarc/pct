@@ -31,6 +31,9 @@ struct Query {
     c: Option<char>,
     /// A unit variant.
     k: Option<Kind>,
+    /// A list.
+    #[serde(default)]
+    l: Vec<String>,
     /// Every pair under another name.
     #[serde(flatten)]
     rest: BTreeMap<String, String>,
@@ -46,8 +49,9 @@ enum Kind {
 }
 
 /// Typed reading of the form `data`. A list of pairs is the pairs of `form::parse`, in order, each with the text and
-/// the octets of its `Field`, lent exactly when the field lends them; a list of owned strings is the same text; and a
-/// struct reads or is refused without a panic, with every pair it does not name in its group.
+/// the octets of its `Field`, lent exactly when the field lends them; a list of owned strings is the same text; a map
+/// of lists has the values of each name in order; and a struct reads or is refused without a panic, with every pair
+/// it does not name in its list or in its group.
 fn typed(data: &[u8]) {
     let fields: Vec<(form::Field<'_>, form::Field<'_>)> = form::parse(data).collect();
     let pairs: Vec<Pair<'_>> = fields.iter().map(|(name, value)| Pair(name.decode_utf8_lossy(), value.decode())).collect();
@@ -61,6 +65,11 @@ fn typed(data: &[u8]) {
         .iter()
         .map(|Pair(name, value)| (name.to_string(), String::from_utf8_lossy(value).into_owned()))
         .collect();
+    let mut lists = BTreeMap::<String, Vec<String>>::new();
+    for (name, value) in &text {
+        lists.entry(name.clone()).or_default().push(value.clone());
+    }
+    assert_eq!(form::from_bytes::<BTreeMap<String, Vec<String>>>(data), Ok(lists));
     assert_eq!(form::from_bytes::<Vec<(String, String)>>(data), Ok(text));
     assert_eq!(form::from_bytes::<()>(data).is_ok(), fields.is_empty());
     if let Ok(query) = form::from_bytes::<Query>(data) {
@@ -74,6 +83,6 @@ fn typed(data: &[u8]) {
         ];
         let named = members.iter().filter(|&&member| member).count();
         // A name that comes twice is one entry of the group.
-        assert!(named + query.rest.len() <= fields.len());
+        assert!(named + query.l.len() + query.rest.len() <= fields.len());
     }
 }

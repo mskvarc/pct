@@ -38,7 +38,7 @@ Percent-encoding writes a byte as `%` and two hex digits where the byte may not 
 - An `Encoder` adds the hex case, the handling of `%` and the spelling of a space. It writes through `Display`, into a `Cow` that borrows text that needs no escape, or into a caller's buffer.
 - `Pct` and `PctBuf` are to percent-encoded text what `str` and `String` are to UTF-8. Text is checked once, and then decoded, split and compared without another check. An escape stands for any octet, so decoding gives bytes.
 - `==` on a `Pct` compares the encoded text. RFC 3986 normalization and equality of the decoded octets are separate methods and map keys.
-- `form` reads and writes HTML forms and URL query strings (`application/x-www-form-urlencoded`). With the `serde` feature it reads them into your own types.
+- `form` reads and writes HTML forms and URL query strings (`application/x-www-form-urlencoded`). With the `serde` feature it reads them into your own types, with lists from repeated names.
 - The crate also implements RFC 8187 extended parameter values, RFC 2231 MIME continuations, RFC 9651 Display Strings, RFC 8141 URN components, and the RFC 3987 mappings between IRIs and URIs.
 - The scanners use NEON on AArch64, SSE2, SSSE3 and AVX2 on x86, and SIMD128 on WebAssembly, with a portable path for every other target.
 
@@ -142,7 +142,7 @@ fn main() {
 }
 ```
 
-With the `serde` feature, `form::from_str` reads a form or a query string into a typed value. It reads the pairs that `form::parse` gives, so a check of the names and a typed read never see the same bytes differently. A number is parsed after its escapes are decoded. Text is borrowed when it needs no decoding and owned when it does. A `Cow<str>` holds either, and a `&str` member refuses text that needed decoding.
+With the `serde` feature, `form::from_str` reads a form or a query string into a typed value. It reads the pairs that `form::parse` gives, so a check of the names and a typed read never see the same bytes differently. A number is parsed after its escapes are decoded, and a list takes every value of its name. Text is borrowed when it needs no decoding and owned when it does. A `Cow<str>` holds either, and a `&str` member refuses text that needed decoding.
 
 ```rust
 use pct::form;
@@ -153,13 +153,14 @@ use std::borrow::Cow;
 struct Search<'a> {
     #[serde(borrow)]
     q: Cow<'a, str>,
-    tag: String,
+    #[serde(default)]
+    tag: Vec<String>,
     page: Option<u32>,
 }
 
 fn main() -> Result<(), form::DeserializeError> {
-    let search: Search<'_> = form::from_str("q=simd&tag=rust+%26+c&page=2")?;
-    assert_eq!(search, Search { q: "simd".into(), tag: "rust & c".into(), page: Some(2) });
+    let search: Search<'_> = form::from_str("q=simd&tag=rust+%26+c&page=2&tag=no_std")?;
+    assert_eq!(search, Search { q: "simd".into(), tag: vec!["rust & c".into(), "no_std".into()], page: Some(2) });
     assert!(matches!(search.q, Cow::Borrowed("simd")));
 
     let error = form::from_str::<Search<'_>>("q=simd&tag=&page=two").unwrap_err();
@@ -204,12 +205,12 @@ The default feature is `std`. With default features off, the crate still validat
 - `unsafe` is denied except in the vector code, in the pointer casts between `str` and `Pct`, and where output that is ASCII alone becomes text without a UTF-8 check.
 - Each fast path is tested and fuzzed against a reference transcribed from its specification, and each SIMD backend against the scalar code.
 - The conformance cases are the web-platform-tests for WHATWG URL and forms, the httpwg tests for Structured Fields, the greenbytes tc2231 cases for `Content-Disposition`, and the examples of each RFC.
-- Typed reading of forms is tested against an independent implementation on generated forms.
+- Typed reading of forms is tested against an independent implementation on generated forms, and its lists against the values that `form::parse` gives each name.
 - The tests run on AArch64, x86_64, i686, big-endian s390x and WebAssembly. Miri runs the portable paths.
 
 ## Scope
 
-`pct` is the percent-encoding layer under URI, URL and HTTP libraries. It does not split URIs, URLs or header fields into their parts, and it does not process host names or IP addresses. Libraries that do can call `pct` for each component. RFC 2047 encoded-words such as `=?utf-8?Q?...?=` are a different encoding and out of scope. Typed reading takes a form as a flat list of pairs with one scalar for each value. A repeated name does not make a list, and a name such as `a[b]` is a name like any other, not a path into a nested value.
+`pct` is the percent-encoding layer under URI, URL and HTTP libraries. It does not split URIs, URLs or header fields into their parts, and it does not process host names or IP addresses. Libraries that do can call `pct` for each component. RFC 2047 encoded-words such as `=?utf-8?Q?...?=` are a different encoding and out of scope. Typed reading takes a form as a flat list of pairs. A list holds the values of one repeated name, and a name such as `a[b]` is a name like any other, not a path into a nested value.
 
 ## Upgrading from 4.x
 

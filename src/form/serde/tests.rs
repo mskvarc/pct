@@ -3,20 +3,21 @@
 use crate::form::{DeserializeError, Deserializer, Field, from_bytes, from_str, parse};
 use serde::{
     Deserialize,
-    de::{self, IgnoredAny},
+    de::{self, IgnoredAny, MapAccess, Visitor},
 };
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
-    fmt::Debug,
+    fmt::{self, Debug},
     format,
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 
 /// A choice of three, one of them under a name that a form writes with `+` or an escape.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Size {
     /// Read from `small`.
@@ -84,6 +85,108 @@ struct Page {
 struct Loose {
     /// The one member that is read.
     n: u8,
+}
+
+/// A query that refuses the names it does not know, with lists beside a member of one value.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tagged {
+    /// A list that may be empty.
+    #[serde(default)]
+    tag: Vec<String>,
+    /// A list that may be absent, behind a newtype struct.
+    id: Option<Ids>,
+    /// One value.
+    n: Option<u32>,
+}
+
+/// A list of numbers behind a newtype struct.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Ids(Vec<u64>);
+
+/// A query whose members are a set, a tuple and a tuple struct, which ask for a sequence as a `Vec` does.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Shaped {
+    /// A set of unit variants.
+    size: BTreeSet<Size>,
+    /// A tuple.
+    point: (i32, i32),
+    /// A tuple struct.
+    span: Option<Span>,
+}
+
+/// A tuple struct of two numbers.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Span(u8, u8);
+
+/// A query with a list inside a flattened group, which serde hands its values as text.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Flattened {
+    /// A member of the query itself.
+    n: Option<u32>,
+    /// The group.
+    #[serde(flatten)]
+    tags: Tags,
+}
+
+/// The group of `Flattened`.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Tags {
+    /// The list.
+    tag: Vec<String>,
+}
+
+/// A query with a flattened group that has a member of each kind that one value reads as.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Mixed {
+    /// A member of the query itself.
+    n: Option<u32>,
+    /// The group.
+    #[serde(flatten)]
+    kinds: Kinds,
+}
+
+/// The group of `Mixed`.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+struct Kinds {
+    /// Text.
+    text: Option<String>,
+    /// A character.
+    letter: Option<char>,
+    /// A unit variant.
+    size: Option<Size>,
+    /// A flag.
+    exact: Option<bool>,
+    /// A number.
+    limit: Option<u32>,
+    /// A floating-point number.
+    ratio: Option<f64>,
+}
+
+/// An enum that serde reads from a buffer of the whole form, in which it finds the tag.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Figure {
+    /// A variant whose member is text.
+    Label {
+        /// The text.
+        text: String,
+    },
+    /// A variant whose member is a number.
+    Square {
+        /// The number.
+        side: u32,
+    },
+}
+
+/// An enum that serde reads from a buffer of the value, against each variant in turn.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    /// A list.
+    Many(Vec<String>),
+    /// One value.
+    One(String),
 }
 
 /// A unit struct, for a form that must have no pairs.
@@ -195,7 +298,183 @@ fn enums_read_unit_variants_by_their_decoded_name() {
 }
 
 #[test]
-fn a_repeated_name_reaches_the_type_once_for_each_pair() {
+fn a_list_takes_every_value_of_its_name() {
+    let tagged: Tagged = from_str("tag=a&n=1&tag=b+c&id=3&t%61g=&id=1&id=3").unwrap();
+    assert_eq!(
+        tagged,
+        Tagged {
+            tag: vec!["a".into(), "b c".into(), String::new()],
+            id: Some(Ids(vec![3, 1, 3])),
+            n: Some(1)
+        }
+    );
+    // One pair is a list of one value, and no pair is no list.
+    assert_eq!(from_str::<Tagged>("tag=").unwrap().tag, [""]);
+    assert_eq!(from_str::<Tagged>("n=1&id=7").unwrap().id, Some(Ids(vec![7])));
+    assert_eq!(
+        from_str::<Tagged>("n=1").unwrap(),
+        Tagged {
+            n: Some(1),
+            ..Tagged::default()
+        }
+    );
+    assert_eq!(message::<Shaped>("point=1&point=2"), "missing field `size`");
+    // A value of a list fails as it does alone, and a member of one value still refuses a second.
+    assert_eq!(message::<Tagged>("id=3&tag=a&id=x"), "invalid digit found in string");
+    assert_eq!(message::<Tagged>("n=1&tag=a&n=2&tag=b"), "duplicate field `n`");
+    assert_eq!(
+        message::<Tagged>("tag=a&bogus=1&tag=b"),
+        "unknown field `bogus`, expected one of `tag`, `id`, `n`"
+    );
+}
+
+#[test]
+fn every_name_of_a_map_of_lists_is_a_list() {
+    let lists: BTreeMap<String, Vec<u8>> = from_str("a=1&b=2&a=3&c=4&b=5&a=6").unwrap();
+    assert_eq!(
+        lists,
+        BTreeMap::from([("a".into(), vec![1, 3, 6]), ("b".into(), vec![2, 5]), ("c".into(), vec![4])])
+    );
+    let lent: BTreeMap<&str, Vec<&str>> = from_str("a=x&b=y&a=z").unwrap();
+    assert_eq!(lent, BTreeMap::from([("a", vec!["x", "z"]), ("b", vec!["y"])]));
+    // Two names are one when their text is, which U+FFFD makes of any bytes that are not UTF-8.
+    let replaced: BTreeMap<String, Vec<String>> = from_bytes(b"%FF=a&x=b&\xFE=c&%EF%BF%BD=d").unwrap();
+    assert_eq!(
+        replaced,
+        BTreeMap::from([("\u{FFFD}".into(), vec!["a".into(), "c".into(), "d".into()]), ("x".into(), vec!["b".into()])])
+    );
+    assert_eq!(from_str::<BTreeMap<String, Vec<String>>>("&").unwrap(), BTreeMap::new());
+}
+
+#[test]
+fn a_set_and_a_tuple_are_lists() {
+    let shaped: Shaped = from_str("size=large&point=1&span=7&size=small&point=-2&size=large&span=9").unwrap();
+    assert_eq!(
+        shaped,
+        Shaped {
+            size: BTreeSet::from([Size::Small, Size::Large]),
+            point: (1, -2),
+            span: Some(Span(7, 9))
+        }
+    );
+    assert_eq!(message::<Shaped>("size=large&point=1"), "invalid length 1, expected a tuple of size 2");
+    assert_eq!(
+        message::<Shaped>("size=large&point=1&point=2&point=3"),
+        "invalid length 3, expected 2 elements in sequence"
+    );
+    assert_eq!(
+        message::<Shaped>("size=large&point=1&point=2&span=1"),
+        "invalid length 1, expected tuple struct Span with 2 elements"
+    );
+    assert_eq!(
+        message::<Shaped>("size=large&size=huge"),
+        "unknown variant `huge`, expected one of `small`, `large`, `extra large`"
+    );
+}
+
+#[test]
+fn a_list_is_read_only_where_the_type_asks_for_one() {
+    // A value of a list is one field, which is no list itself.
+    assert_eq!(
+        message::<BTreeMap<String, Vec<Vec<String>>>>("a=1&a=2"),
+        "invalid type: string \"1\", expected a sequence"
+    );
+    // A flattened group gets the text of each pair, whether the name comes once or twice.
+    assert_eq!(message::<Flattened>("n=1&tag=a"), "invalid type: string \"a\", expected a sequence");
+    assert_eq!(message::<Flattened>("n=1&tag=a&tag=b"), "invalid type: string \"a\", expected a sequence");
+    // A name that no member has is skipped each time it comes.
+    assert_eq!(from_str::<Loose>("skipped=1&n=7&skipped=2").unwrap(), Loose { n: 7 });
+    // A list reads from any pairs that can be read twice.
+    let pairs: Vec<_> = parse("tag=a&q=x&tag=b&id=1").collect();
+    let kept = pairs.iter().copied().filter(|(name, _)| name.decode_utf8_lossy() != "q");
+    assert_eq!(
+        Tagged::deserialize(Deserializer::new(kept)).unwrap(),
+        Tagged {
+            tag: vec!["a".into(), "b".into()],
+            id: Some(Ids(vec![1])),
+            n: None
+        }
+    );
+}
+
+#[test]
+fn brackets_are_part_of_a_name() {
+    /// A query whose list a client writes under a name with brackets.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Bracketed {
+        /// The list under that name.
+        #[serde(rename = "id[]", default)]
+        id: Vec<u8>,
+        /// A list under a name without brackets.
+        #[serde(default)]
+        tag: Vec<String>,
+    }
+
+    let bracketed: Bracketed = from_str("id[]=1&tag[]=a&id%5B%5D=2").unwrap();
+    assert_eq!(bracketed, Bracketed { id: vec![1, 2], tag: vec![] });
+}
+
+#[test]
+fn a_member_that_serde_buffers_reads_as_text_alone() {
+    assert_eq!(
+        from_str::<Mixed>("n=1&text=10&letter=%C3%A9&size=extra+large").unwrap(),
+        Mixed {
+            n: Some(1),
+            kinds: Kinds {
+                text: Some("10".into()),
+                letter: Some('é'),
+                size: Some(Size::ExtraLarge),
+                ..Kinds::default()
+            }
+        }
+    );
+    // What is parsed from the text of a value does not read from the buffer, which holds the text.
+    assert_eq!(message::<Mixed>("limit=10"), "invalid type: string \"10\", expected u32");
+    assert_eq!(message::<Mixed>("ratio=1.5"), "invalid type: string \"1.5\", expected f64");
+    assert_eq!(message::<Mixed>("exact=true"), "invalid type: string \"true\", expected a boolean");
+    // The group reads as a value of its own from the same form.
+    assert_eq!(
+        from_str::<Kinds>("n=1&limit=10&ratio=1.5&exact=true").unwrap(),
+        Kinds {
+            exact: Some(true),
+            limit: Some(10),
+            ratio: Some(1.5),
+            ..Kinds::default()
+        }
+    );
+    assert_eq!(from_str::<Figure>("kind=label&text=3").unwrap(), Figure::Label { text: "3".into() });
+    assert_eq!(message::<Figure>("kind=square&side=3"), "invalid type: string \"3\", expected u32");
+    // A member that takes whatever comes is one value, the last of its name in a map.
+    let any: BTreeMap<String, OneOrMany> = from_str("a=1&a=2&b=3").unwrap();
+    assert_eq!(
+        any,
+        BTreeMap::from([("a".into(), OneOrMany::One("2".into())), ("b".into(), OneOrMany::One("3".into()))])
+    );
+}
+
+#[test]
+fn a_value_asked_for_before_its_name_is_refused() {
+    /// A visitor that breaks the rule of serde that the name of an entry is read before its value.
+    struct Hasty;
+
+    impl<'de> Visitor<'de> for Hasty {
+        type Value = IgnoredAny;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<IgnoredAny, A::Error> {
+            map.next_value()
+        }
+    }
+
+    let error = de::Deserializer::deserialize_map(Deserializer::new(parse("a=1")), Hasty).unwrap_err();
+    assert_eq!(error.to_string(), "a value was asked for before its name");
+}
+
+#[test]
+fn a_member_of_one_value_gets_a_repeated_name_once_for_each_pair() {
     assert_eq!(message::<Query>("n=1&n=2"), "duplicate field `n`");
     assert_eq!(message::<Query>("n=1&%6E=2"), "duplicate field `n`");
     let pairs: Vec<(String, String)> = from_str("a=1&&a=2&").unwrap();
@@ -288,6 +567,8 @@ fn an_error_has_the_name_it_is_about() {
     assert_eq!(name::<Query>("%6E=two").as_deref(), Some("n"));
     assert_eq!(name::<Query>("size=huge").as_deref(), Some("size"));
     assert_eq!(name::<Vec<(String, u8)>>("a=1&b=x&c=2").as_deref(), Some("b"));
+    assert_eq!(name::<Tagged>("tag=a&id=1&n=2&id=x").as_deref(), Some("id"));
+    assert_eq!(name::<Shaped>("size=large&point=1").as_deref(), Some("point"));
     // The pair whose name does not read.
     assert_eq!(name::<Query>("n=1&bog%75s=1").as_deref(), Some("bogus"));
     assert_eq!(name::<BTreeMap<u8, String>>("1=a&x=b").as_deref(), Some("x"));
@@ -295,10 +576,13 @@ fn an_error_has_the_name_it_is_about() {
     // A member that is missing or comes twice.
     assert_eq!(name::<Loose>("a=1").as_deref(), Some("n"));
     assert_eq!(name::<Query>("n=1&q=a&n=2").as_deref(), Some("n"));
-    // No one name: the form as a whole, a field alone.
+    // No one name: the form as a whole, a field alone, and a value from a buffer of serde, where a missing member still
+    // has its name.
     assert_eq!(name::<()>("a=1"), None);
     assert_eq!(name::<String>("a=1"), None);
     assert_eq!(u8::deserialize(Field::new("x")).unwrap_err().name(), None);
+    assert_eq!(name::<Mixed>("limit=10"), None);
+    assert_eq!(name::<Figure>("kind=square").as_deref(), Some("side"));
 }
 
 #[test]
