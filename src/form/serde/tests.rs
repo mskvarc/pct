@@ -1,16 +1,19 @@
 //! Typed reading of forms: every type a member can have, and every message.
 
-use crate::form::{DeserializeError, Deserializer, Field, from_bytes, from_str, parse};
+use crate::form::{DeserializeError, Deserializer, Field, from_bytes, from_str, parse, serde::lists::SEARCHES};
 use serde::{
     Deserialize,
-    de::{self, IgnoredAny, MapAccess, Visitor},
+    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 use std::{
     borrow::Cow,
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fmt::{self, Debug},
+    fmt::{self, Debug, Display},
     format,
+    iter,
+    str::FromStr,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -242,6 +245,83 @@ fn numbers_and_flags_parse_after_decoding() {
     assert_eq!(chars, [('a', 'é')]);
 }
 
+/// Checks that the field `text` reads into a `T` as the `FromStr` of `T` reads its decoded text: to the same number
+/// or with its message.
+fn reads_as_parsed<T: DeserializeOwned + FromStr<Err: Display> + PartialEq + Debug>(text: &str) {
+    let expected = Field::new(text).decode_utf8_lossy().parse::<T>().map_err(|error| error.to_string());
+    let read = T::deserialize(Field::new(text)).map_err(|error| error.to_string());
+    assert_eq!(read, expected, "{text:?}");
+    // The same from a form, whose parser knows that the value has nothing to decode.
+    let read = from_str::<Vec<(String, T)>>(&format!("n={text}")).map_err(|error| error.to_string());
+    assert_eq!(read, expected.map(|number| vec![("n".into(), number)]), "{text:?}");
+}
+
+/// [`reads_as_parsed`] for every integer type.
+fn reads_as_every_integer(text: &str) {
+    reads_as_parsed::<u8>(text);
+    reads_as_parsed::<u16>(text);
+    reads_as_parsed::<u32>(text);
+    reads_as_parsed::<u64>(text);
+    reads_as_parsed::<u128>(text);
+    reads_as_parsed::<i8>(text);
+    reads_as_parsed::<i16>(text);
+    reads_as_parsed::<i32>(text);
+    reads_as_parsed::<i64>(text);
+    reads_as_parsed::<i128>(text);
+}
+
+#[test]
+fn integers_read_as_their_decoded_text_parses() {
+    // Fewer of each under Miri, which runs every read some thousand times as long.
+    let widths: &[u32] = if cfg!(miri) { &[8, 64] } else { &[8, 16, 32, 64, 128] };
+    let lens: Vec<usize> = if cfg!(miri) { vec![0, 1, 8, 9, 19, 20] } else { (0..=23).collect() };
+    let signs: &[&str] = if cfg!(miri) {
+        &["", "-", "%2D"]
+    } else {
+        &["", "-", "+", "%2D", "%2B", " ", "--", "-+"]
+    };
+    let (others, places): (&[u8], usize) = if cfg!(miri) { (b":a", 7) } else { (b"/:-+ %aA.\0\x7F", 1) };
+    // The ends of every type, and the numbers next to them.
+    let mut ends = Vec::new();
+    for &bits in widths {
+        let unsigned = u128::MAX >> (128 - bits);
+        let signed = i128::MAX >> (128 - bits);
+        ends.extend([unsigned.to_string(), (unsigned - 1).to_string(), (unsigned / 10).to_string()]);
+        ends.extend([signed.to_string(), (-signed).to_string(), format!("-{}", signed.unsigned_abs() + 1)]);
+        if bits < 128 {
+            ends.extend([(unsigned + 1).to_string(), (signed + 1).to_string(), format!("-{}", signed.unsigned_abs() + 2)]);
+        }
+    }
+    for end in &ends {
+        reads_as_every_integer(end);
+        reads_as_every_integer(&format!("000{end}"));
+    }
+    // Every number of digits on both sides of what is read as words, with zeros in front, a sign and no digits.
+    for len in lens {
+        let counted: String = "1234567890".chars().cycle().take(len).collect();
+        for number in [counted, "9".repeat(len), "0".repeat(len)] {
+            for sign in signs {
+                reads_as_every_integer(&format!("{sign}{number}"));
+            }
+        }
+    }
+    // Any byte that is no digit, at every place of a number that is read as words and of one that is not.
+    for len in [3, 8, 16, 19] {
+        for at in (0..len).step_by(places) {
+            for &other in others {
+                let mut number: Vec<u8> = b"1234567890".iter().copied().cycle().take(len).collect();
+                number[at] = other;
+                reads_as_every_integer(&String::from_utf8(number).unwrap());
+            }
+        }
+    }
+    reads_as_parsed::<bool>("true");
+    reads_as_parsed::<bool>("false");
+    for other in ["", "True", "1", "true ", "tru", "falsee", "%74rue", "t+rue"] {
+        reads_as_parsed::<bool>(other);
+    }
+}
+
 #[test]
 fn an_option_is_some_whenever_the_name_is_there() {
     assert_eq!(from_str::<Query>("").unwrap(), Query::default());
@@ -346,6 +426,182 @@ fn every_name_of_a_map_of_lists_is_a_list() {
     assert_eq!(from_str::<BTreeMap<String, Vec<String>>>("&").unwrap(), BTreeMap::new());
 }
 
+/// The names that the forms of the tests below draw from, written in more ways than one: with an escape, a `+`,
+/// bytes that are not UTF-8 and the text they are replaced by, what only looks like an escape, and names of one
+/// length that differ after their first seven bytes alone.
+const WRITTEN: [&[u8]; 24] = [
+    b"a",
+    b"%61",
+    b"b",
+    b"ab",
+    b"a+b",
+    b"a%20b",
+    b"a b",
+    b"\xFF",
+    b"%FF",
+    b"%EF%BF%BD",
+    b"\xEF\xBF\xBD",
+    b"\xC3\xA9",
+    b"%C3%A9",
+    b"%",
+    b"%25",
+    b"%zz",
+    b"%2",
+    b"",
+    b"c",
+    b"%63",
+    b"prefix-one",
+    b"prefix-two",
+    b"prefix-%74wo",
+    b"prefix+one",
+];
+
+/// A form of `pairs` pairs whose names are drawn from [`WRITTEN`] and from `more` names beside them, by `below`,
+/// which gives a number below its bound.
+fn form_of(pairs: usize, more: usize, mut below: impl FnMut(usize) -> usize) -> Vec<u8> {
+    let mut form = Vec::new();
+    for value in 0..pairs {
+        match WRITTEN.get(below(WRITTEN.len() + more)) {
+            Some(name) => form.extend_from_slice(name),
+            None => form.extend_from_slice(format!("k{}", below(more)).as_bytes()),
+        }
+        form.extend_from_slice(format!("={value}&").as_bytes());
+    }
+    form
+}
+
+/// A source of numbers below a bound, the same in every run.
+fn numbers() -> impl FnMut(usize) -> usize {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    move |bound| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % 4096).unwrap() % bound
+    }
+}
+
+#[test]
+fn a_map_of_many_lists_reads_as_the_pairs_group() {
+    let mut below = numbers();
+    let mut most = 0;
+    for round in 0..if cfg!(miri) { 4 } else { 400 } {
+        // Few names and many, so that some forms are searched alone and others are indexed part of the way.
+        let form = form_of(below(120), [0, 4, 30, 60][round % 4], &mut below);
+        let mut lists = BTreeMap::<String, Vec<String>>::new();
+        for (name, value) in parse(&form) {
+            lists
+                .entry(name.decode_utf8_lossy().into_owned())
+                .or_default()
+                .push(value.decode_utf8_lossy().into_owned());
+        }
+        assert_eq!(from_bytes(&form).as_ref(), Ok(&lists), "{}", form.escape_ascii());
+        most = most.max(lists.len());
+    }
+    assert!(most > 2 * SEARCHES, "{most}");
+}
+
+#[test]
+fn names_that_start_alike_are_told_apart() {
+    // Names of one length with the same first seven bytes, and names too long for their length to tell them apart.
+    let (long, longer) = ("y".repeat(300), "y".repeat(301));
+    let form = format!("{long}=1&{longer}=2&prefix-one=3&{long}=4&prefix-two=5&prefix-one=6&{longer}=7");
+    let lists: BTreeMap<String, Vec<u8>> = from_str(&form).unwrap();
+    assert_eq!(
+        lists,
+        BTreeMap::from([
+            (long, vec![1, 4]),
+            (longer, vec![2, 7]),
+            ("prefix-one".into(), vec![3, 6]),
+            ("prefix-two".into(), vec![5])
+        ])
+    );
+}
+
+/// What a member of [`Turns`] read: one value or a list.
+#[derive(Debug, PartialEq)]
+enum Read {
+    /// One value.
+    One(String),
+    /// A list.
+    Many(Vec<String>),
+}
+
+/// The entries of a form, read by a type that asks for a list at every third entry and for one value at the
+/// others, whatever the name: the same name is then now one value and now a list.
+#[derive(Debug, PartialEq)]
+struct Turns(Vec<(String, Read)>);
+
+impl<'de> Deserialize<'de> for Turns {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Turns, D::Error> {
+        /// The visitor of [`Turns`].
+        struct Entries;
+
+        impl<'de> Visitor<'de> for Entries {
+            type Value = Turns;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Turns, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let read = if entries.len() % 3 == 2 {
+                        Read::Many(map.next_value()?)
+                    } else {
+                        Read::One(map.next_value()?)
+                    };
+                    entries.push((name, read));
+                }
+                Ok(Turns(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+#[test]
+fn a_list_takes_the_pairs_that_the_form_has_not_read() {
+    let mut below = numbers();
+    let (mut most, mut longest) = (0, 0);
+    for round in 0..if cfg!(miri) { 4 } else { 400 } {
+        let mut lists = 0;
+        let form = form_of(below(150), [0, 4, 30, 60][round % 4], &mut below);
+        // What the type must get: each pair in turn that no list took, and for a list every later pair of the
+        // same name that no list took.
+        let pairs: Vec<(String, String)> = parse(&form)
+            .map(|(name, value)| (name.decode_utf8_lossy().into_owned(), value.decode_utf8_lossy().into_owned()))
+            .collect();
+        let mut taken = vec![false; pairs.len()];
+        let mut expected = Vec::new();
+        for (place, (name, value)) in pairs.iter().enumerate() {
+            if taken[place] {
+                continue;
+            }
+            if expected.len() % 3 == 2 {
+                let mut values = vec![value.clone()];
+                for (later, (other, value)) in pairs.iter().enumerate().skip(place + 1) {
+                    if other == name && !taken[later] {
+                        taken[later] = true;
+                        values.push(value.clone());
+                    }
+                }
+                longest = longest.max(values.len());
+                lists += 1;
+                expected.push((name.clone(), Read::Many(values)));
+            } else {
+                expected.push((name.clone(), Read::One(value.clone())));
+            }
+        }
+        assert_eq!(from_bytes::<Turns>(&form), Ok(Turns(expected)), "{}", form.escape_ascii());
+        most = most.max(lists);
+    }
+    // Some form has more lists than are searched, and some list more values than a few.
+    assert!(most > SEARCHES && longest > 3, "{most} {longest}");
+}
+
 #[test]
 fn a_set_and_a_tuple_are_lists() {
     let shaped: Shaped = from_str("size=large&point=1&span=7&size=small&point=-2&size=large&span=9").unwrap();
@@ -384,16 +640,30 @@ fn a_list_is_read_only_where_the_type_asks_for_one() {
     assert_eq!(message::<Flattened>("n=1&tag=a&tag=b"), "invalid type: string \"a\", expected a sequence");
     // A name that no member has is skipped each time it comes.
     assert_eq!(from_str::<Loose>("skipped=1&n=7&skipped=2").unwrap(), Loose { n: 7 });
-    // A list reads from any pairs that can be read twice.
+    // A list reads from any pairs, which are read once: here from an iterator that cannot be cloned.
     let pairs: Vec<_> = parse("tag=a&q=x&tag=b&id=1").collect();
     let kept = pairs.iter().copied().filter(|(name, _)| name.decode_utf8_lossy() != "q");
+    let once: Box<dyn Iterator<Item = (Field<'_>, Field<'_>)>> = Box::new(kept);
     assert_eq!(
-        Tagged::deserialize(Deserializer::new(kept)).unwrap(),
+        Tagged::deserialize(Deserializer::new(once)).unwrap(),
         Tagged {
             tag: vec!["a".into(), "b".into()],
             id: Some(Ids(vec![1])),
             n: None
         }
+    );
+    // Fields that were not parsed from a form do not say whether they need decoding.
+    let built = [("t%61g", "a+b"), ("tag", "c"), ("t+g", "d"), ("tag", "%65")].map(|(name, value)| (Field::new(name), Field::new(value)));
+    assert_eq!(
+        Tagged::deserialize(Deserializer::new(iter::once((Field::new("n"), Field::new("7"))).chain(built)))
+            .unwrap_err()
+            .to_string(),
+        "unknown field `t g`, expected one of `tag`, `id`, `n`"
+    );
+    let lists: BTreeMap<String, Vec<String>> = BTreeMap::deserialize(Deserializer::new(built)).unwrap();
+    assert_eq!(
+        lists,
+        BTreeMap::from([("tag".into(), vec!["a b".into(), "c".into(), "e".into()]), ("t g".into(), vec!["d".into()])])
     );
 }
 

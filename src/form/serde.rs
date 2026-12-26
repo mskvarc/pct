@@ -8,6 +8,7 @@
 mod error;
 mod field;
 mod lists;
+mod numbers;
 #[cfg(test)]
 mod tests;
 
@@ -193,17 +194,18 @@ pub struct Deserializer<I> {
     pairs: I,
 }
 
-impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)> + Clone> Deserializer<I> {
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> Deserializer<I> {
     /// A deserializer of `pairs`, read in their order: an iterator of them or a collection, such as a `Vec`.
     ///
-    /// The iterator is cloned when a member first asks for a list, to find the later values of each name.
+    /// The pairs are read once. When a member first asks for a list, those not yet read are collected, so that each
+    /// list finds the later values of its name among them.
     #[must_use]
     pub fn new(pairs: impl IntoIterator<IntoIter = I>) -> Deserializer<I> {
         Deserializer { pairs: pairs.into_iter() }
     }
 }
 
-impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)> + Clone> de::Deserializer<'de> for Deserializer<I> {
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> de::Deserializer<'de> for Deserializer<I> {
     type Error = DeserializeError;
 
     forward_to_deserialize_any! {
@@ -257,7 +259,7 @@ impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> SeqAccess<'de> for Liste
 /// The entries of a form, for a type that reads it as a struct or a map: each pair in the order written, except the
 /// pairs that a list has taken.
 struct Members<'de, I> {
-    /// The pairs not yet read.
+    /// The pairs not yet read, until a member asks for a list, which moves them to `lists`.
     pairs: I,
     /// The pair whose name the type has read and whose value it has not.
     member: Option<(Field<'de>, Field<'de>)>,
@@ -265,17 +267,18 @@ struct Members<'de, I> {
     lists: Option<Lists<'de>>,
 }
 
-impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)> + Clone> MapAccess<'de> for Members<'de, I> {
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> MapAccess<'de> for Members<'de, I> {
     type Error = DeserializeError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, DeserializeError> {
-        for member in self.pairs.by_ref() {
-            if !self.lists.as_mut().is_some_and(Lists::step) {
-                self.member = Some(member);
-                return seed.deserialize(member.0).map(Some).map_err(|error| error.with_name(member.0));
-            }
+        self.member = match &mut self.lists {
+            Some(lists) => lists.next_unread(),
+            None => self.pairs.next(),
+        };
+        match self.member {
+            Some((name, _)) => seed.deserialize(name).map(Some).map_err(|error| error.with_name(name)),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeserializeError> {
@@ -308,7 +311,7 @@ macro_rules! one_value {
     };
 }
 
-impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)> + Clone> de::Deserializer<'de> for Member<'_, 'de, I> {
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> de::Deserializer<'de> for Member<'_, 'de, I> {
     type Error = DeserializeError;
 
     one_value! {
@@ -340,8 +343,7 @@ impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)> + Clone> de::Deserializer
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
         let Members { pairs, lists, .. } = self.members;
-        let name = self.name.decode_utf8_lossy();
-        let later = lists.get_or_insert_with(|| Lists::new(pairs.clone())).take(&name);
+        let later = lists.get_or_insert_with(|| Lists::new(pairs)).take(self.name);
         SeqDeserializer::new(iter::once(self.value).chain(later)).deserialize_any(visitor)
     }
 

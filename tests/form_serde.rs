@@ -1,6 +1,6 @@
-//! Typed reading of forms against `serde_urlencoded` 0.7.1 on generated forms, which must read to the same values and
-//! fail with the same messages, lists against the pairs of `form::parse`, and `serde_path_to_error` naming the member
-//! that does not read.
+//! Typed reading of forms against `serde_urlencoded` 0.7.1 on generated forms and on integers of every length, which
+//! must read to the same values and fail with the same messages, lists against the pairs of `form::parse`, and
+//! `serde_path_to_error` naming the member that does not read.
 
 use pct::form::{self, Deserializer};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -184,6 +184,52 @@ fn typed_reading_agrees_with_serde_urlencoded() {
     for some in [strict, loose, grouped, unit] {
         assert!(some > FORMS / 20 && some < 2 * FORMS - FORMS / 20, "{read:?}");
     }
+}
+
+#[test]
+fn integers_agree_with_serde_urlencoded() {
+    // Numbers of every length on both sides of what each type holds, with zeros in front, a sign as written and as an
+    // escape, and a byte that is no digit at either end: each reads to the same number or fails with the same message.
+    // The types of 128 bits are not among them, which `serde_urlencoded` does not read.
+    let mut read = 0;
+    for len in 0..=21 {
+        let largest: String = "184467440737095516159".chars().take(len).collect();
+        for number in [largest, "9".repeat(len), format!("{:0>len$}", "1")] {
+            for (before, after) in [
+                ("", ""),
+                ("-", ""),
+                ("%2D", ""),
+                ("+", ""),
+                ("%2B", ""),
+                ("", "a"),
+                ("", "+"),
+                ("0", ""),
+                ("-0", ""),
+            ] {
+                let form = format!("n={before}{number}{after}");
+                let results = [
+                    reads_the_same::<Vec<(String, u8)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, u16)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, u32)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, u64)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, i8)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, i16)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, i32)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, i64)>>(form.as_bytes()),
+                    reads_the_same::<Vec<(String, bool)>>(form.as_bytes()),
+                ];
+                read += results.into_iter().filter(|&read| read).count();
+            }
+        }
+    }
+    for flag in ["true", "false", "True", "1", "", "tru%65", "false+"] {
+        assert_eq!(
+            reads_the_same::<Vec<(String, bool)>>(format!("b={flag}").as_bytes()),
+            matches!(flag, "true" | "false" | "tru%65")
+        );
+    }
+    // Some numbers fit some types and no number fits a flag.
+    assert!(read > 1_000 && read < 5_000, "{read}");
 }
 
 #[test]

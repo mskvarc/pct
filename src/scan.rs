@@ -63,6 +63,8 @@ mod owned;
 pub(crate) mod scalar;
 mod sink;
 #[cfg(feature = "alloc")]
+pub(crate) mod split;
+#[cfg(feature = "alloc")]
 mod whole;
 
 cfg_if! {
@@ -87,7 +89,10 @@ cfg_if! {
 }
 
 #[cfg(feature = "alloc")]
-pub(crate) use crate::scan::whole::{DecodeWhole, decode, decode_onto};
+pub(crate) use crate::scan::{
+    backend::{Splitter, take_sequence},
+    whole::{DecodeWhole, decode, decode_onto},
+};
 pub(crate) use crate::scan::{
     class::{AsciiBits, HighBytes, ScanClass},
     escapes::{Escapes, Spelling},
@@ -218,13 +223,6 @@ pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, u
 #[inline]
 pub(crate) fn find_percent(bytes: &[u8]) -> Option<usize> {
     scalar::find_percent(bytes)
-}
-
-/// The position of the first `needle` of `bytes`: inline for short input, by `memchr` for long input.
-#[cfg(feature = "alloc")]
-#[inline]
-pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    scalar::find_byte(bytes, needle)
 }
 
 /// Checks that every `%` of `bytes` is followed by two hex digits. The error is at the first `%` that is not.

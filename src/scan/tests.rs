@@ -354,6 +354,105 @@ fn searches_agree_with_a_byte_at_a_time_search() {
     }
 }
 
+/// The splitter of a form, which the form module has with `alloc`.
+#[cfg(feature = "alloc")]
+mod splitting {
+    use crate::scan::backends::check_split;
+    use std::vec::Vec;
+
+    /// The bytes that a splitter tells apart, and of those it does not a letter and a hex digit: the marks, the two
+    /// escapes, and two bytes that are not ASCII, the lowest of them among these.
+    const ALPHABET: &[u8; 8] = b"&=%+a2\xC3\x80";
+
+    #[test]
+    fn every_short_form_splits_as_the_reference_splits_it() {
+        let longest: u32 = if cfg!(miri) { 3 } else { 6 };
+        let mut forms = 0;
+        for len in 0..=longest {
+            let mut digits = vec![0_usize; len as usize];
+            loop {
+                let form: Vec<u8> = digits.iter().map(|&digit| ALPHABET[digit]).collect();
+                check_split(&form);
+                forms += 1;
+                // The next string of this length, counted in the base of the alphabet.
+                let Some(turned) = digits.iter().position(|&digit| digit + 1 < ALPHABET.len()) else {
+                    break;
+                };
+                digits[turned] += 1;
+                digits[..turned].fill(0);
+            }
+        }
+        assert_eq!(forms, (0..=longest).map(|len| ALPHABET.len().pow(len)).sum::<usize>());
+    }
+
+    /// A sequence of `len` bytes whose name has `name` of them, with `mark` written at `at`, where that lies in it.
+    fn sequence(len: usize, name: usize, at: usize, mark: u8) -> Vec<u8> {
+        let mut sequence: Vec<u8> = (0..len).map(|i| b"abcXYZ019-._~"[i % 13]).collect();
+        if let Some(byte) = sequence.get_mut(name) {
+            *byte = b'=';
+        }
+        if let Some(byte) = sequence.get_mut(at) {
+            *byte = mark;
+        }
+        sequence
+    }
+
+    #[test]
+    fn sequences_of_every_length_split_at_every_place_in_a_window() {
+        // Miri runs the splitter that is the reference, so a few forms of each kind are enough there.
+        let lens: &[usize] = if cfg!(miri) {
+            &[0, 5, 64, 65]
+        } else {
+            &[
+                0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65, 66, 100, 130, 200, 400,
+            ]
+        };
+        let before: &[usize] = if cfg!(miri) { &[60] } else { &[0, 1, 13, 30, 47, 60, 62, 63, 64, 70] };
+        let step = if cfg!(miri) { 3 } else { 1 };
+        for &len in lens {
+            for name in [0, 1, len / 2, len.saturating_sub(1), len, 63, 64, 65].into_iter().step_by(step) {
+                // A mark in the name, on the `=`, in the value and at both ends, and a sequence without one.
+                let places = [0, name.saturating_sub(1), name, name + 1, len.saturating_sub(1), len, 63, 64];
+                for at in places.into_iter().step_by(step) {
+                    for mark in b"%+=a\xC3\x80\xFF".iter().copied().step_by(step) {
+                        let this = sequence(len, name, at, mark);
+                        for &before in before {
+                            // The sequence after one of `before` bytes, at the end of the form and before another.
+                            let mut form = sequence(before, 3, before, b'a');
+                            form.push(b'&');
+                            form.extend_from_slice(&this);
+                            check_split(&form);
+                            form.extend_from_slice(b"&k=v%20+&&last");
+                            check_split(&form);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forms_of_many_short_sequences_split_across_windows() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % 1024).unwrap() % bound
+        };
+        for _ in 0..if cfg!(miri) { 20 } else { 20_000 } {
+            let mut form = Vec::new();
+            for _ in 0..below(40) {
+                // Mostly letters, so that sequences run to some length, and now and then a long one.
+                let len = if below(16) == 0 { below(150) } else { below(24) };
+                form.extend((0..len).map(|_| if below(4) == 0 { ALPHABET[below(ALPHABET.len())] } else { b'a' }));
+                form.push(b'&');
+            }
+            check_split(&form);
+        }
+    }
+}
+
 /// The one-pass modes, against the oracle, which needs `alloc`.
 #[cfg(feature = "alloc")]
 mod modes {

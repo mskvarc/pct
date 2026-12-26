@@ -24,7 +24,19 @@ use crate::{
         HighBytes,
         SMALL,
         ScanClass,
-        backends::{count_stop_shorts, count_stops, decodes, encode_all, encode_shorts, encodes, find_stop_shorts, find_stops, scalar_decoded, validates},
+        backends::{
+            check_split,
+            count_stop_shorts,
+            count_stops,
+            decodes,
+            encode_all,
+            encode_shorts,
+            encodes,
+            find_stop_shorts,
+            find_stops,
+            scalar_decoded,
+            validates,
+        },
         mode::{Checked, Form, Lenient, Valid},
         room_for,
         scalar,
@@ -160,6 +172,8 @@ pub fn scanners(data: &[u8]) {
         assert_eq!(decode(hay, &mut out), None, "form {name}");
         assert_eq!(out, field, "form {name}");
     }
+    // The splitter of a form, against the one that reads a byte at a time.
+    check_split(hay);
 }
 
 /// Validation, decoding, lenient decoding, normalization, encoding and the IRI mappings against the oracle and their

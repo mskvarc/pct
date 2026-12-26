@@ -1,11 +1,14 @@
 //! The portable backend, for targets without a vector backend, for Miri and under `--cfg pct_force_scalar`: the
 //! word-at-a-time class scan, and validation, escaping and decoding a byte or a run at a time.
 
-#[cfg(feature = "alloc")]
-use crate::scan::DecodeWhole;
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::backends::{CountStops, Decode, FindStop, Variants};
 use crate::scan::{AsciiBits, Escapes, Finish, HighBytes, ScanClass, Spelling, mode::Mode, scalar};
+#[cfg(feature = "alloc")]
+use crate::scan::{
+    DecodeWhole,
+    split::{self, Sequence},
+};
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 #[cfg(any(test, pct_fuzzing))]
@@ -92,6 +95,31 @@ pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
         scalar::find_percent(bytes).is_none()
     }
 }
+
+/// The splitter of a form, which keeps nothing between the sequences here: each is read a byte at a time.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+pub(crate) struct Splitter;
+
+#[cfg(feature = "alloc")]
+impl Splitter {
+    /// A splitter for the start of a form.
+    pub(crate) const fn new() -> Splitter {
+        Splitter
+    }
+}
+
+/// The first sequence of `rest`, read a byte at a time.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn take_sequence(_splitter: &mut Splitter, rest: &[u8]) -> Sequence {
+    split::sequence(rest)
+}
+
+/// The search that a vector splitter takes past its window counts as used in a build of this backend, which tests it
+/// alone.
+#[cfg(feature = "alloc")]
+const _: fn(&[u8], u8) -> Option<usize> = scalar::find_byte;
 
 /// Decodes `src`, shorter than [`SMALL`](crate::scan::SMALL) bytes, in mode `M`: by its function out of line.
 #[cfg(feature = "alloc")]

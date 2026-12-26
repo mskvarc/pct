@@ -51,10 +51,16 @@ pub(crate) fn cow_str(octets: Cow<'_, [u8]>) -> Result<Cow<'_, str>, Utf8Error> 
 }
 
 /// The octets as text, each invalid UTF-8 sequence replaced by U+FFFD, borrowed when they are borrowed and valid.
+///
+/// Valid octets, by far the most, take the strict check alone, which reads ASCII a word at a time where the lossy
+/// conversion reads it a byte at a time.
 #[cfg(feature = "alloc")]
 pub(crate) fn cow_str_lossy(octets: Cow<'_, [u8]>) -> Cow<'_, str> {
     match octets {
-        Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes),
+        Cow::Borrowed(bytes) => match str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => String::from_utf8_lossy(bytes),
+        },
         Cow::Owned(bytes) => match String::from_utf8(bytes) {
             Ok(text) => Cow::Owned(text),
             Err(error) => Cow::Owned(String::from_utf8_lossy(error.as_bytes()).into_owned()),

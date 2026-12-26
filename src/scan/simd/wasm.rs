@@ -9,7 +9,7 @@
 #![expect(clippy::inline_always, reason = "vector methods must inline into the functions compiled with SIMD128")]
 
 #[cfg(feature = "alloc")]
-use crate::scan::DecodeWhole;
+pub(crate) use crate::scan::simd::split::{Splitter, take_sequence};
 use crate::scan::{
     AsciiBits,
     Escapes,
@@ -25,6 +25,8 @@ use crate::scan::{
         vector::{BIT, DecodeLanes, Expand, Lookup, Vector, Words},
     },
 };
+#[cfg(feature = "alloc")]
+use crate::scan::{DecodeWhole, simd::split};
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
     backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, short_check, spelled_small},
@@ -384,6 +386,14 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
 #[inline]
 pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
     decoder::nothing_to_decode::<_, M>(Simd128::new(), bytes)
+}
+
+/// The marks of the first 64 bytes of the form `rest`, for its splitter. Out of line: one call serves every pair of
+/// the window, and the kernel stays out of each loop over the pairs of a form.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+pub(crate) fn split_window(rest: &[u8]) -> Splitter {
+    split::window(Simd128::new(), rest)
 }
 
 /// Decodes `src`, shorter than 64 bytes, in mode `M`: by its function out of line.

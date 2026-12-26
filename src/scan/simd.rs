@@ -40,6 +40,8 @@ macro_rules! feature_call {
     }};
 }
 
+#[cfg(feature = "alloc")]
+use crate::scan::split::{Sequence, sequence};
 use crate::scan::{AsciiBits, Filled, Spelling, mode::Valid, room_for, scalar};
 #[cfg(feature = "alloc")]
 use alloc::string::String;
@@ -49,6 +51,8 @@ pub(crate) mod encoder;
 mod load;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon;
+#[cfg(feature = "alloc")]
+pub(crate) mod split;
 pub(crate) mod stops;
 pub(crate) mod validator;
 mod vector;
@@ -63,6 +67,10 @@ const _: (Decode, EscapeSmall) = (scalar::decode::<Valid>, scalar::escape_small:
 /// The same for the one that needs an allocator.
 #[cfg(feature = "alloc")]
 const _: fn(&[u8], AsciiBits, Spelling) -> String = scalar::escape_to_string;
+/// The splitter of the portable backend counts as used too: a vector backend takes it only in the tests that compare
+/// its own with it.
+#[cfg(feature = "alloc")]
+const _: fn(&[u8]) -> Sequence = sequence;
 /// A decoder into a slice.
 type Decode = fn(&[u8], &mut [u8]) -> Filled;
 /// An escaping of short input.

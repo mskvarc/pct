@@ -1,22 +1,25 @@
 //! A name or a value of a form as the deserializer of itself.
 
-use crate::form::{Field, serde::DeserializeError};
+use crate::form::{
+    Field,
+    serde::{
+        DeserializeError,
+        numbers::{flag, parsed, signed, unsigned},
+    },
+};
 use alloc::borrow::Cow;
 use serde::{
     de::{self, IntoDeserializer, Visitor, value::CowStrDeserializer},
     forward_to_deserialize_any,
 };
 
-/// The methods of the [`Field`] deserializer that read a number or a `bool`: each parses the decoded text with the
-/// `FromStr` of its type, whose message is the error.
-macro_rules! parsed {
-    ($($method:ident $visit:ident $type:ty,)*) => {
+/// The methods of the [`Field`] deserializer that read a number or a `bool`, each by the function that reads its type
+/// from a field.
+macro_rules! numbers {
+    ($($method:ident $visit:ident $read:ident,)*) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
-                match self.decode_utf8_lossy().parse::<$type>() {
-                    Ok(value) => visitor.$visit(value),
-                    Err(error) => Err(de::Error::custom(error)),
-                }
+                visitor.$visit($read(self)?)
             }
         )*
     };
@@ -54,20 +57,20 @@ impl<'de> de::Deserializer<'de> for Field<'de> {
         char str string unit unit_struct seq tuple tuple_struct map struct identifier
     }
 
-    parsed! {
-        deserialize_bool visit_bool bool,
-        deserialize_i8 visit_i8 i8,
-        deserialize_i16 visit_i16 i16,
-        deserialize_i32 visit_i32 i32,
-        deserialize_i64 visit_i64 i64,
-        deserialize_i128 visit_i128 i128,
-        deserialize_u8 visit_u8 u8,
-        deserialize_u16 visit_u16 u16,
-        deserialize_u32 visit_u32 u32,
-        deserialize_u64 visit_u64 u64,
-        deserialize_u128 visit_u128 u128,
-        deserialize_f32 visit_f32 f32,
-        deserialize_f64 visit_f64 f64,
+    numbers! {
+        deserialize_bool visit_bool flag,
+        deserialize_i8 visit_i8 signed,
+        deserialize_i16 visit_i16 signed,
+        deserialize_i32 visit_i32 signed,
+        deserialize_i64 visit_i64 signed,
+        deserialize_i128 visit_i128 signed,
+        deserialize_u8 visit_u8 unsigned,
+        deserialize_u16 visit_u16 unsigned,
+        deserialize_u32 visit_u32 unsigned,
+        deserialize_u64 visit_u64 unsigned,
+        deserialize_u128 visit_u128 unsigned,
+        deserialize_f32 visit_f32 parsed,
+        deserialize_f64 visit_f64 parsed,
     }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {

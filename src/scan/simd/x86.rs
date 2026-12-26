@@ -84,6 +84,8 @@ mod baseline;
 mod variants;
 mod vector;
 
+#[cfg(feature = "alloc")]
+pub(crate) use crate::scan::simd::split::{Splitter, take_sequence};
 #[cfg(any(test, pct_fuzzing))]
 pub(crate) use crate::scan::simd::x86::variants::{decodes, variants};
 use crate::scan::{
@@ -105,7 +107,7 @@ use crate::scan::{
     },
 };
 #[cfg(feature = "alloc")]
-use crate::scan::{DecodeWhole, whole::Whole};
+use crate::scan::{DecodeWhole, simd::split, whole::Whole};
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 with_detection! {
@@ -540,6 +542,22 @@ fn surely_valid_sse2(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn surely_valid(bytes: &[u8]) -> bool {
     feature_call!(surely_valid_sse2(bytes))
+}
+
+/// The marks of the first 64 bytes of the form `rest`, for its splitter, with SSE2.
+#[cfg(feature = "alloc")]
+#[target_feature(enable = "sse2")]
+fn split_window_sse2(rest: &[u8]) -> Splitter {
+    split::window(Sse::<Baseline>::new(), rest)
+}
+
+/// The marks of the first 64 bytes of the form `rest`, for its splitter, with SSE2 at every level, so that no
+/// level is checked for a kernel this small. The target enables the feature. Out of line: one call serves every pair of
+/// the window, and the kernel stays out of each loop over the pairs of a form.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+pub(crate) fn split_window(rest: &[u8]) -> Splitter {
+    feature_call!(split_window_sse2(rest))
 }
 
 /// Decodes the input of `finish`, shorter than 64 bytes, in mode `M`: in one call from SSSE3 on, and with SSE2 alone by

@@ -187,6 +187,30 @@ pub(crate) fn scalar_decoded(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Splits `form` into its sequences by the splitter of the build's backend, and checks each against the reference, which
+/// reads a byte at a time: the same end and the same name, nothing known that the reference does not know, and all
+/// that the reference knows of a name of at most 64 bytes and of the value of a sequence of at most 64 bytes, which
+/// every splitter sees whole.
+#[cfg(feature = "alloc")]
+pub(crate) fn check_split(form: &[u8]) {
+    let mut splitter = scan::Splitter::new();
+    let mut rest = form;
+    while !rest.is_empty() {
+        let expected = scan::split::sequence(rest);
+        let found = scan::take_sequence(&mut splitter, rest);
+        let at = form.len() - rest.len();
+        assert_eq!((found.end, found.name), (expected.end, expected.name), "at {at} of {:?}", form.escape_ascii());
+        for (part, found, expected, whole) in [
+            ("name", found.name_is, expected.name_is, expected.name <= 64),
+            ("value", found.value_is, expected.value_is, expected.end <= 64),
+        ] {
+            assert!(found <= expected, "the {part} at {at} of {:?}", form.escape_ascii());
+            assert!(found == expected || !whole, "the {part} at {at} of {:?}", form.escape_ascii());
+        }
+        rest = rest.get(found.end + 1..).unwrap_or_default();
+    }
+}
+
 /// `common` followed by the entries of the build's backend.
 fn with_backend<F>(common: impl IntoIterator<Item = (&'static str, F)>, backend: Vec<(&'static str, F)>) -> Vec<(&'static str, F)> {
     common.into_iter().chain(backend).collect()
