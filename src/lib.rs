@@ -46,7 +46,8 @@
 //! - `rfc2231`: the `rfc2231` module; implies `rfc8187`.
 //! - `encoding_rs`: RFC 8187 values in other charsets, and WHATWG "percent-encode after encoding" for legacy form
 //!   charsets.
-//! - `serde`: `Serialize` and `Deserialize` for [`Pct`], borrowed or boxed, and [`PctBuf`], validating on input.
+//! - `serde`: `Serialize` and `Deserialize` for [`Pct`], borrowed or boxed, and [`PctBuf`], validating on input; and
+//!   with `alloc`, [`form::from_str`], which reads a form into a typed value.
 //!
 //! Without `alloc`, validation, sets, encoders with `Display` and [`Encoder::encode_to_slice`], [`Pct::decoded_bytes`],
 //! [`Pct::decode_to_slice`] and Display String serialization all work on caller-provided buffers.
@@ -98,7 +99,8 @@ pub use crate::{
     set::{NonAscii, Set},
 };
 
-/// The examples of the README, compiled and run as documentation tests. One uses the `rfc8187` module, so they run only with that feature.
-#[cfg(all(doctest, feature = "rfc8187"))]
+/// The examples of the README, compiled and run as documentation tests. One uses the `rfc8187` module and one reads a
+/// form with serde, so they run only with those features.
+#[cfg(all(doctest, feature = "rfc8187", feature = "serde"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;

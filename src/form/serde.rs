@@ -1,0 +1,229 @@
+//! Reading a form into a typed value with serde: [`from_str`] and [`from_bytes`] read a whole form, [`Deserializer`]
+//! reads any sequence of pairs, and a [`Field`] is the deserializer of its own name or value.
+//!
+//! The pairs are those of [`parse`] and the text and octets those of the [`Field`], so a typed value and a loop over
+//! the pairs never read the same bytes differently.
+
+mod error;
+mod field;
+#[cfg(test)]
+mod tests;
+
+pub use crate::form::serde::error::DeserializeError;
+use crate::form::{Field, parse};
+use serde::{
+    Deserialize,
+    de::{
+        self,
+        DeserializeSeed,
+        MapAccess,
+        SeqAccess,
+        Visitor,
+        value::{MapDeserializer, SeqDeserializer},
+    },
+    forward_to_deserialize_any,
+};
+
+/// Reads the form `input` into a `T`, as [`Deserializer`] reads the pairs of [`parse`].
+///
+/// A struct takes each pair by its name, and a member reads its value as the [`Field`] describes: text decoded and
+/// borrowed when nothing needed decoding, a number parsed after decoding, an `Option` that is `None` only when the name
+/// is absent.
+///
+/// ```
+/// use pct::form;
+/// use serde::Deserialize;
+/// use std::borrow::Cow;
+///
+/// #[derive(Debug, PartialEq, Deserialize)]
+/// struct Search<'a> {
+///     #[serde(borrow)]
+///     q: Cow<'a, str>,
+///     page: Option<u32>,
+///     sort: Option<Sort>,
+/// }
+///
+/// #[derive(Debug, PartialEq, Deserialize)]
+/// #[serde(rename_all = "lowercase")]
+/// enum Sort {
+///     Newest,
+///     Oldest,
+/// }
+///
+/// let search: Search<'_> = form::from_str("q=rust+%26+simd&page=2&sort=newest")?;
+/// assert_eq!(
+///     search,
+///     Search {
+///         q: "rust & simd".into(),
+///         page: Some(2),
+///         sort: Some(Sort::Newest)
+///     }
+/// );
+///
+/// let error = form::from_str::<Search<'_>>("q=x&page=two").unwrap_err();
+/// assert_eq!(error.to_string(), "invalid digit found in string");
+/// assert_eq!(error.name(), Some("page"));
+/// # Ok::<(), form::DeserializeError>(())
+/// ```
+///
+/// # Errors
+///
+/// A [`DeserializeError`] with the message of serde, of `T` or of the `FromStr` of a number, when the form does not
+/// read as a `T`.
+pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T, DeserializeError> {
+    from_bytes(input.as_bytes())
+}
+
+/// Reads the form `input` into a `T`, as [`from_str`] does, from bytes that need not be UTF-8.
+///
+/// A name or a value that is not UTF-8 reads as text with U+FFFD, as the standard specifies, and as its octets into a
+/// type that asks for bytes, such as `&[u8]`. A `Vec<u8>` is not one: serde reads it as a sequence of numbers.
+///
+/// ```
+/// let pairs: Vec<(String, String)> = pct::form::from_bytes(b"a=1&b=caf%C3%A9+\xFF")?;
+/// assert_eq!(
+///     pairs,
+///     [
+///         ("a".into(), "1".into()),
+///         ("b".into(), "café \u{FFFD}".into())
+///     ]
+/// );
+/// # Ok::<(), pct::form::DeserializeError>(())
+/// ```
+///
+/// # Errors
+///
+/// A [`DeserializeError`] with the message of serde, of `T` or of the `FromStr` of a number, when the form does not
+/// read as a `T`.
+pub fn from_bytes<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T, DeserializeError> {
+    T::deserialize(Deserializer::new(parse(input)))
+}
+
+/// A serde deserializer of a form: of any sequence of name-value pairs, such as those of [`parse`].
+///
+/// The type that is read decides how the pairs are taken:
+///
+/// - A struct or a map takes each pair as an entry, in the order written. A repeated name comes once for each pair,
+///   so a derived struct refuses it as a duplicate field.
+/// - A sequence takes each pair as a tuple of a name and a value.
+/// - `()` or a unit struct takes a form without pairs.
+/// - A newtype struct passes its content through.
+///
+/// A name or a value is read by its [`Field`], which is a deserializer too, and a value is one scalar: a repeated name
+/// does not make a list, and a name such as `a[b]` does not make a nested value.
+///
+/// [`from_str`] and [`from_bytes`] read a whole form. A caller that checks the pairs first, or reads only some of them,
+/// gives the pairs themselves and writes no second form:
+///
+/// ```
+/// use pct::form::{self, Deserializer};
+/// use serde::Deserialize;
+///
+/// #[derive(Debug, PartialEq, Deserialize)]
+/// #[serde(deny_unknown_fields)]
+/// struct Page {
+///     limit: Option<u32>,
+///     offset: Option<u32>,
+/// }
+///
+/// let pairs = form::parse("limit=10&q=a+b&offset=20");
+/// let paging = pairs.filter(|(name, _)| name.decode_utf8_lossy() != "q");
+/// assert_eq!(
+///     Page::deserialize(Deserializer::new(paging))?,
+///     Page {
+///         limit: Some(10),
+///         offset: Some(20)
+///     }
+/// );
+/// # Ok::<(), form::DeserializeError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Deserializer<I> {
+    /// The pairs of the form, none of them read yet.
+    pairs: I,
+}
+
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> Deserializer<I> {
+    /// A deserializer of `pairs`, read in their order: an iterator of them or a collection, such as a `Vec`.
+    #[must_use]
+    pub fn new(pairs: impl IntoIterator<IntoIter = I>) -> Deserializer<I> {
+        Deserializer { pairs: pairs.into_iter() }
+    }
+}
+
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> de::Deserializer<'de> for Deserializer<I> {
+    type Error = DeserializeError;
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option tuple tuple_struct
+        map struct enum identifier ignored_any
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
+        visitor.visit_map(Members {
+            pairs: self.pairs,
+            member: None,
+        })
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
+        visitor.visit_seq(Listed { pairs: self.pairs })
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
+        MapDeserializer::new(self.pairs).end().and_then(|()| visitor.visit_unit())
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, DeserializeError> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, DeserializeError> {
+        visitor.visit_newtype_struct(self)
+    }
+}
+
+/// The pairs of a form, for a type that reads it as a sequence: each pair as a sequence of its name and its value.
+struct Listed<I> {
+    /// The pairs not yet read.
+    pairs: I,
+}
+
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> SeqAccess<'de> for Listed<I> {
+    type Error = DeserializeError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, DeserializeError> {
+        let Some((name, value)) = self.pairs.next() else {
+            return Ok(None);
+        };
+        let pair = SeqDeserializer::new([name, value].into_iter());
+        seed.deserialize(pair).map(Some).map_err(|error| error.with_name(name))
+    }
+}
+
+/// The entries of a form, for a type that reads it as a struct or a map: each pair in the order written.
+struct Members<'de, I> {
+    /// The pairs not yet read.
+    pairs: I,
+    /// The pair whose name the type has read and whose value it has not.
+    member: Option<(Field<'de>, Field<'de>)>,
+}
+
+impl<'de, I: Iterator<Item = (Field<'de>, Field<'de>)>> MapAccess<'de> for Members<'de, I> {
+    type Error = DeserializeError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, DeserializeError> {
+        self.member = self.pairs.next();
+        match self.member {
+            Some((name, _)) => seed.deserialize(name).map(Some).map_err(|error| error.with_name(name)),
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeserializeError> {
+        match self.member.take() {
+            Some((name, value)) => seed.deserialize(value).map_err(|error| error.with_name(name)),
+            None => Err(de::Error::custom("a value was asked for before its name")),
+        }
+    }
+}

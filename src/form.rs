@@ -6,6 +6,10 @@
 //! the text the standard specifies (invalid UTF-8 replaced by U+FFFD), or strict UTF-8, and its raw bytes too.
 //! [`Serializer`] appends pairs to a `String`.
 //!
+//! With the `serde` feature, [`from_str`] and [`from_bytes`] read a form into a typed value, [`Deserializer`] reads any
+//! sequence of pairs, and a [`Field`] is the serde deserializer of its own name or value, so typed reading sees the
+//! pairs and the text that [`parse`] gives. The [`Serializer`] is not serde's: it writes pairs, not structs.
+//!
 //! ```
 //! use pct::form;
 //!
@@ -28,8 +32,12 @@
 //! assert_eq!(body, "q=rust+%26+simd&n=1%2B1");
 //! ```
 
+#[cfg(feature = "serde")]
+mod serde;
 mod serializer;
 
+#[cfg(feature = "serde")]
+pub use crate::form::serde::{DeserializeError, Deserializer, from_bytes, from_str};
 pub use crate::form::serializer::Serializer;
 use crate::{
     Encoded,

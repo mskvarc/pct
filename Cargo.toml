@@ -8,8 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mskvarc/pct"
 documentation = "https://docs.rs/pct"
 readme = "README.md"
-description = "Percent-encoding for URIs, IRIs, URLs, HTML forms and HTTP: character sets, validated strings and RFC 8187 extended values, with SIMD scanners."
-keywords = ["percent-encoding", "url", "uri", "iri", "rfc8187"]
+description = "Percent-encoding for URIs, IRIs, URLs, HTML forms, query strings and HTTP: character sets, validated strings and RFC 8187 extended values, with SIMD scanners."
+keywords = ["percent-encoding", "url", "uri", "iri", "query-string"]
 categories = ["encoding", "web-programming", "no-std"]
 include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE.md", "/LICENSE-MIT.md"]
 autobenches = false
@@ -34,7 +34,7 @@ rfc8187 = ["alloc", "dep:endonym"]
 rfc2231 = ["rfc8187"]
 # Legacy charsets: RFC 8187 values in other charsets and WHATWG percent-encode after encoding.
 encoding_rs = ["alloc", "dep:encoding_rs"]
-# `Serialize` and `Deserialize` for `Pct` and `PctBuf`.
+# `Serialize` and `Deserialize` for `Pct` and `PctBuf`, and with `alloc` reading a form into a typed value.
 serde = ["dep:serde"]
 
 [dependencies]
@@ -54,6 +54,8 @@ percent-encoding = "2.3.2"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
+serde_path_to_error = "0.1.20"
+serde_urlencoded = "0.7.1"
 sfv = "0.17.0"
 urlencoding = "2.1.3"
 urn-rs = "1.0.0"
@@ -73,6 +75,10 @@ required-features = ["encoding_rs"]
 [[test]]
 name = "differential"
 required-features = ["std"]
+
+[[test]]
+name = "form_serde"
+required-features = ["serde", "std"]
 
 [[test]]
 name = "guard_pages"
