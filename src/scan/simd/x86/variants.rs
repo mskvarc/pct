@@ -13,21 +13,23 @@ use crate::scan::{
         decoder::Stored,
         x86::{
             WithAvx2,
+            WithSse2,
             WithSsse3,
             count_stops_avx2,
             count_stops_short,
             count_stops_short_avx2,
             count_stops_short_ssse3,
+            count_stops_sse2,
             count_stops_ssse3,
             count_stops_ssse3_popcnt,
-            decode_long_baseline,
-            decode_small_baseline,
             encode_avx2,
+            encode_sse2,
             encode_ssse3,
             find_stop_avx2,
             find_stop_short,
             find_stop_short_avx2,
             find_stop_short_ssse3,
+            find_stop_sse2,
             find_stop_ssse3,
             members_avx2,
             members_ssse3,
@@ -68,7 +70,8 @@ pub(crate) fn variants() -> Variants {
     let ssse3 = std::is_x86_feature_detected!("ssse3");
     let popcnt = std::is_x86_feature_detected!("popcnt");
     let avx2 = std::is_x86_feature_detected!("avx2") && popcnt;
-    let find_stops: [(&str, bool, FindStop); 2] = [
+    let find_stops: [(&str, bool, FindStop); 3] = [
+        ("sse2", true, |hay, class| feature_call!(find_stop_sse2(hay, class))),
         ("ssse3", ssse3, |hay, class| feature_call!(find_stop_ssse3(hay, class))),
         ("avx2", avx2, |hay, class| feature_call!(find_stop_avx2(hay, class))),
     ];
@@ -88,14 +91,23 @@ pub(crate) fn variants() -> Variants {
         }),
         ("x86", true, count_stops_short),
     ];
-    let count_stops: [(&str, bool, CountStops); 3] = [
+    let count_stops: [(&str, bool, CountStops); 4] = [
+        ("sse2", true, |hay, class| feature_call!(count_stops_sse2(hay, class))),
         ("ssse3", ssse3, |hay, class| feature_call!(count_stops_ssse3(hay, class))),
         ("ssse3_popcnt", ssse3 && popcnt, |hay, class| {
             feature_call!(count_stops_ssse3_popcnt(hay, class))
         }),
         ("avx2", avx2, |hay, class| feature_call!(count_stops_avx2(hay, class))),
     ];
-    let encodes: [(&str, bool, Encode); 2] = [
+    let encodes: [(&str, bool, Encode); 3] = [
+        ("sse2", true, |src, escapes, room| {
+            let fits = fits(src, escapes, room);
+            #[expect(unsafe_code, reason = "calls a kernel compiled with a target feature, which writes through a pointer")]
+            // SAFETY: every CPU of this backend has SSE2, and `fits` says that the output and the slack fit.
+            unsafe {
+                encode_sse2(src, escapes, room, fits)
+            }
+        }),
         ("ssse3", ssse3, |src, escapes, room| {
             let fits = fits(src, escapes, room);
             #[expect(unsafe_code, reason = "calls a kernel compiled with a target feature, which writes through a pointer")]
@@ -150,13 +162,43 @@ pub(crate) fn variants() -> Variants {
         count_stop_shorts: detected(&count_stop_shorts),
         count_stops: detected(&count_stops),
         encodes: detected(&encodes),
-        encode_shorts: detected(&encode_shorts(ssse3, avx2)),
+        encode_shorts: detected(&[sse2_encode_shorts(), encode_shorts(ssse3, avx2)].concat()),
         validates: detected(&validates),
         members: detected(&members),
     }
 }
 
-/// The short escapings of every level, each with whether the CPU runs it, given that for SSSE3 and AVX2: into a buffer,
+/// The short escapings of the SSE2 level, which every CPU runs: into a buffer, and into a new vector.
+fn sse2_encode_shorts() -> Vec<(&'static str, bool, EncodeShort)> {
+    let into: EncodeShort = |src, escapes, out| {
+        spelled_small(
+            src,
+            escapes,
+            out,
+            |src, ascii, high| WithSse2.stops_small(src, ascii, high),
+            |src, stops, _, spelling, out| {
+                by_sixteens!(src.len(), |N| Some(WithSse2.escape_small::<N, { room_for(N) }>(
+                    src,
+                    stops,
+                    spelling,
+                    Room::of(out).slot()?
+                )))
+            },
+        )
+    };
+    let all = Vec::from([("sse2_into", true, into)]);
+    #[cfg(feature = "alloc")]
+    let all = {
+        let text: EncodeShort = |src, escapes, out| {
+            let vector: EscapeToVec = |src, stops, _, spelling| WithSse2.escape_to_vec(src, stops, spelling);
+            spelled_vector(src, escapes, out, |src, ascii, high| WithSse2.stops_small(src, ascii, high), vector)
+        };
+        [all, Vec::from([("sse2_text", true, text)])].concat()
+    };
+    all
+}
+
+/// The short escapings of the levels above SSE2, each with whether the CPU runs it, given that for SSSE3 and AVX2: into a buffer,
 /// and into a new vector, which needs an allocator.
 fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShort)> {
     let all: Vec<(&str, bool, EncodeShort)> = Vec::from([
@@ -269,9 +311,9 @@ unsafe fn decode_with_avx2<M: Mode, F: Stored>(finish: F) -> F::Answer {
 /// The input of `finish` decoded in mode `M` at the SSE2 level, whatever its length.
 fn decode_with_sse2<M: Mode, F: Stored>(finish: F) -> F::Answer {
     if finish.src().len() < SMALL {
-        decode_small_baseline::<M, F>(finish)
+        WithSse2.decode_small::<M, F>(finish)
     } else {
-        decode_long_baseline::<M, F>(finish, 0)
+        WithSse2.decode_long::<M, F>(finish, 0)
     }
 }
 

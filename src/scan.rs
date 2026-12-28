@@ -15,9 +15,9 @@
 //! is found where it is called.
 //!
 //! The vector backends live in `simd`: NEON on little-endian AArch64, whose lanes are the bytes in memory order as the
-//! masks assume, SSSE3 or AVX2 on x86 with the shuffle, SSE2 there for validation and decoding by blocks, and SIMD128
-//! on WebAssembly when the module enables it. Every other target, Miri and `--cfg pct_force_scalar` take the byte and
-//! word loops of `portable`, but Miri takes the x86 kernels under `--cfg pct_miri_simd`, for the levels that the target
+//! masks assume, SSSE3 or AVX2 on x86 with the shuffle, SSE2 there with compares and copies in its place, and SIMD128 on
+//! WebAssembly when the module enables it. Every other target, Miri and `--cfg pct_force_scalar` take the byte and word
+//! loops of `portable`, but Miri takes the x86 kernels under `--cfg pct_miri_simd`, for the levels that the target
 //! enables. The `cfg_if!` below is the one place that names the targets of each.
 
 /// Expands to the items of the first block in a build that meets the condition and to those of the second in any other.

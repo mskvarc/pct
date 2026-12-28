@@ -1,116 +1,66 @@
-//! The decoder of the SSE2 level. SSE2 has no shuffle to compact with, so its vectors only find the `%` bytes of each
-//! 64-byte block, and the bytes move by copies.
-#![expect(clippy::inline_always, reason = "the kernel must inline into the function compiled with SSE2")]
+//! The kernels of the SSE2 level, for CPUs without the byte shuffle that the kernels of the other levels look classes
+//! up with, spell escapes with and compact with.
+//!
+//! In their place, compares find the bytes that need a closer look as a mask, each of those is looked at by itself, and
+//! the bytes between them move by copies of a fixed length: a block of the input goes to the output whole, and after
+//! each change what follows it goes there again, to where the change has moved it. Every copy but the last is partly
+//! overwritten, and the lengths of the runs between changes cost no branch that depends on them.
+#![expect(clippy::inline_always, reason = "the kernels must inline into the function compiled with SSE2")]
 
-use crate::{
-    hex,
-    scan::{
-        NoRoom,
-        Room,
-        SliceSink,
-        Slot,
-        mode::Valid,
-        scalar,
-        simd::{
-            validator::{Marked, block_mask},
-            vector::Vector,
-        },
-        written,
-    },
-};
-use core::mem::MaybeUninit;
+#[cfg(target_arch = "x86")]
+use core::arch::x86::__m128i;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::__m128i;
+use core::{mem::MaybeUninit, ptr};
 
-/// Decodes the block `block` of `src`, which starts at `start` and whose escapes are all valid and start at the bits of
-/// `escapes`, from its byte `cursor` on into `out`. Returns where it ends in the block, past it when its last escape
-/// ends in the next, and the length of the output.
+pub(super) mod class;
+pub(super) mod decode;
+pub(super) mod encode;
+
+/// The bytes that the kernels of long input take a step.
+const BLOCK: usize = 64;
+
+/// Copies `N` bytes, a multiple of sixteen, by vectors: a copy of the core library may take eight bytes at a time, as
+/// the compiler sees fit for the CPUs of the target. The bytes need not be initialised.
 ///
-/// A block dense with escapes is decoded a byte at a time, and a sparse one a run at a time. The lengths are locals:
-/// kept in a sink, each run waited for the one before it to reach memory, and 4 KiB with one escape in twenty
-/// characters took 1.4 times as long (the x86 measurement of 2026-12-22).
+/// # Safety
+///
+/// `N` bytes from `from` on are readable, `N` from `to` on are writable, and the two do not overlap.
 #[inline(always)]
-fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mut cursor: usize, mut out: Slot<'_, 64>) -> (usize, usize) {
-    /// The octet of the escape at `at`, whose digits a valid input has.
-    #[inline(always)]
-    fn octet(src: &[u8], at: usize) -> u8 {
-        match src.get(at + 1..at + 3) {
-            Some(&[hi, lo]) => hex::decode_valid(hi, lo),
-            Some(_) | None => 0,
+#[expect(unsafe_code, reason = "a kernel that reads and writes through pointers")]
+unsafe fn copy<const N: usize>(from: *const u8, to: *mut u8) {
+    const { assert!(N.is_multiple_of(16), "the copy takes whole vectors") };
+    for n in 0..N / 16 {
+        // SAFETY: the caller's promise covers this part of the bytes, the vector may hold bytes that are not
+        // initialised, and the read needs no alignment.
+        let sixteen = unsafe { from.add(16 * n).cast::<MaybeUninit<__m128i>>().read_unaligned() };
+        // SAFETY: as above, for the write.
+        unsafe {
+            to.add(16 * n).cast::<MaybeUninit<__m128i>>().write_unaligned(sixteen);
         }
     }
-    // A block gives a byte at most for each of its own, so everything below has room.
-    let mut out = out.room();
-    let mut len = 0;
-    if escapes.count_ones() > 8 {
-        while let Some(&byte) = block.get(cursor) {
-            let (byte, read) = if escapes >> cursor & 1 == 0 {
-                (byte, 1)
-            } else {
-                (octet(src, start + cursor), 3)
-            };
-            out.word(len, &[byte]);
-            len += 1;
-            cursor += read;
-        }
-        return (cursor, len);
-    }
-    while escapes != 0 {
-        let at = escapes.trailing_zeros() as usize;
-        escapes &= escapes - 1;
-        // Only input that breaks the precondition has a `%` among the digits of an escape.
-        if let Some(run) = block.get(cursor..at) {
-            len = out.copy(len, run).unwrap_or(len);
-            out.word(len, &[octet(src, start + at)]);
-            len += 1;
-            cursor = at + 3;
-        }
-    }
-    len = out.copy(len, block.get(cursor..).unwrap_or_default()).unwrap_or(len);
-    (cursor.max(64), len)
 }
 
-/// Decodes `src`, whose escapes are all valid, into `out` and returns the length of the output.
+/// Copies `N` bytes, a word or a vector of them.
 ///
-/// Consecutive 64-byte blocks without `%` are copied in one piece, and [`decode_block`] decodes any other: into `out`
-/// where that has 64 bytes of room, and through a buffer near its end.
+/// # Safety
+///
+/// As for [`copy`].
 #[inline(always)]
-pub(super) fn decode<V: Vector>(token: V, src: &[u8], room: &mut Room<'_>) -> Result<usize, NoRoom> {
-    let percent = token.splat(b'%');
-    let (blocks, _) = src.as_chunks::<64>();
-    let mut out = SliceSink::over(room.past(0));
-    // Everything before `read` is decoded; the blocks without a `%` after it wait for the next one with a `%`.
-    let mut read = 0;
-    for (n, block) in blocks.iter().enumerate() {
-        let start = n * 64;
-        let escapes = block_mask(token, block, Marked::Equal(percent));
-        if escapes == 0 {
-            continue;
-        }
-        if let Some(literal) = src.get(read..start) {
-            out.put(literal)?;
-            read = start;
-        }
-        let cursor = read - start;
-        let end = if let Some(slot) = out.room().slot::<64>() {
-            let (end, len) = decode_block(src, start, block, escapes, cursor, slot);
-            #[expect(unsafe_code, reason = "the decoding of a block says how many bytes it wrote")]
-            // SAFETY: the decoding wrote the first `len` bytes of the slot, which is where the room starts.
-            unsafe {
-                out.advance(len);
-            }
-            end
-        } else {
-            let mut buffer = [MaybeUninit::uninit(); 64];
-            let (end, len) = decode_block(src, start, block, escapes, cursor, Slot::of(&mut buffer));
-            #[expect(unsafe_code, reason = "the decoding of a block says how many bytes it wrote")]
-            // SAFETY: the decoding wrote the first `len` bytes of the buffer.
-            let output = unsafe { written(&buffer, len) };
-            out.put(output)?;
-            end
-        };
-        read = start + end;
+#[expect(unsafe_code, reason = "a kernel that reads and writes through pointers")]
+const unsafe fn copy_piece<const N: usize>(from: *const u8, to: *mut u8) {
+    // SAFETY: the caller's promise is the same, and bytes need no alignment.
+    unsafe {
+        ptr::copy_nonoverlapping(from, to, N);
     }
-    let done = out.len();
-    let rest = scalar::decode::<Valid>(src.get(read..).unwrap_or_default(), &mut out.room())?;
-    // The mode of valid input reports no fault.
-    Ok(done + rest.unwrap_or(0))
+}
+
+/// Input of four to eight bytes in order in one word, with zeros past its end: the last four moved to where the first
+/// four end. `None` for any other length.
+#[inline(always)]
+fn one_word(src: &[u8]) -> Option<u64> {
+    match (src.len(), src.first_chunk::<4>(), src.last_chunk::<4>()) {
+        (4..=8, Some(first), Some(last)) => Some(u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (src.len() - 4))),
+        _ => None,
+    }
 }

@@ -34,7 +34,7 @@ use crate::{
         scalar,
     },
 };
-use core::ops::Range;
+use core::{hint::black_box, ops::Range};
 use std::{string::String, vec::Vec};
 
 mod rooms;
@@ -414,6 +414,32 @@ fn whole_outputs_fill_a_slice_of_their_length_and_no_shorter_one() {
             let before = out.len();
             encode_onto(&src, run, &escapes, &mut out);
             assert_eq!(out.get(before..), Some(&expected[..]), "{capacity} {escapes:?} {src:?}");
+        }
+    }
+}
+
+/// Leaves `byte` all over the stack that the next call takes.
+#[inline(never)]
+fn paint(byte: u8) {
+    black_box([byte; 4096]);
+}
+
+#[test]
+fn nothing_of_the_stack_gets_into_a_slice() {
+    let encoder = rfc3986::UNRESERVED.encoder();
+    // Every length of the short kernels and some past them, with an escape in every `step` bytes.
+    for len in (1..=70).step_by(if cfg!(miri) { 3 } else { 1 }) {
+        for step in [2, 7, 64] {
+            let text: String = (0..len).map(|at| if at % step == 1 { '/' } else { 'a' }).collect();
+            // The bytes past the output may change, but not to what the stack held. Miri also refuses a byte that is
+            // not initialised.
+            let [first, second] = [0x5A, 0xA5].map(|byte| {
+                paint(byte);
+                let mut out = [0u8; 256];
+                assert!(encoder.encode_to_slice(&text, &mut out).is_ok(), "{text:?}");
+                out
+            });
+            assert_eq!(first, second, "{text:?}");
         }
     }
 }

@@ -59,6 +59,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The level of a CPU without SSSE3, which has kernels of its own.
+          - target: x86_64-unknown-linux-gnu
+            features: +sse2
           - target: x86_64-unknown-linux-gnu
             features: +ssse3
           - target: x86_64-unknown-linux-gnu
@@ -75,7 +78,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >-
           cargo "+$NIGHTLY" miri test --all-features --lib --locked --target ${{ matrix.target }} --
-          a_run_of_escapes texts_of_changing whole_outputs no_length_starts
+          a_run_of_escapes texts_of_changing whole_outputs no_length_starts nothing_of_the_stack
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
           RUSTFLAGS: --cfg pct_miri_simd -C target-feature=${{ matrix.features }}

@@ -370,7 +370,7 @@ fn new_text<V: Wide, const N: usize, const ROOM: usize>(token: V, src: &[u8], st
 /// [`escape_small`] of fewer than four bytes, which fill no vector: each byte's output is stored as one four-byte word,
 /// whose unused bytes the next one overwrites. Out of line, so that the loop costs the kernel no register.
 #[inline(never)]
-fn escape_fewest(src: &[u8], stops: u64, spelling: Spelling, mut out: Room<'_>) -> usize {
+pub(super) fn escape_fewest(src: &[u8], stops: u64, spelling: Spelling, mut out: Room<'_>) -> usize {
     let words = spelling.words();
     let mut written = 0;
     for (at, &byte) in src.iter().enumerate() {
@@ -391,7 +391,7 @@ fn escape_fewest(src: &[u8], stops: u64, spelling: Spelling, mut out: Room<'_>) 
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-fn new_fewest(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
+pub(super) fn new_fewest(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
     let mut out = [MaybeUninit::uninit(); 16];
     let len = escape_fewest(src, stops, spelling, Room::buffer(&mut out));
     #[expect(unsafe_code, reason = "the escaping says how many bytes it wrote")]

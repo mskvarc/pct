@@ -63,8 +63,8 @@ mod wide;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) mod x86;
 
-/// The scalar loops that the SSE2 level takes count as used in every build of a vector backend: NEON and SIMD128 take
-/// them only in the tests that compare the backends.
+/// The scalar loops count as used in every build of a vector backend, which takes them, or some of them, only in the tests
+/// that compare the backends.
 const _: (Decode, Encode, EscapeSmall) = (scalar::decode::<Valid>, scalar::encode, scalar::escape_small::<{ room_for(4) }>);
 /// The same for the one that needs an allocator.
 #[cfg(feature = "alloc")]

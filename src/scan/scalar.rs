@@ -188,9 +188,9 @@ pub(crate) fn stops_of_few(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`, a word at a time.
 ///
 /// No word-wide test checks membership in an arbitrary set cheaply, so each eight-byte word ANDs eight bitmap lookups
-/// with one branch, and the position is found byte by byte only in the word that fails. The portable backend and the
-/// x86 SSE2 level scan with it, and the vector class scan takes input shorter than one vector to it; longer input ends
-/// with a vector that overlaps the last whole one.
+/// with one branch, and the position is found byte by byte only in the word that fails. The portable backend scans with
+/// it, and the vector class scan takes input shorter than one vector to it; longer input ends with a vector that overlaps
+/// the last whole one.
 pub(crate) fn find_stop_words(hay: &[u8], class: &ScanClass) -> usize {
     let (words, _) = hay.as_chunks::<8>();
     let start = words
