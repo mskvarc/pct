@@ -10,6 +10,7 @@
   <a href="#usage">Usage</a> ·
   <a href="#features">Features</a> ·
   <a href="#correctness">Correctness</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#scope">Scope</a> ·
   <a href="#licence">Licence</a>
 </p>
@@ -206,7 +207,62 @@ The default feature is `std`. With default features off, the crate still validat
 - Each fast path is tested and fuzzed against a reference transcribed from its specification, and each SIMD backend against the scalar code.
 - The conformance cases are the web-platform-tests for WHATWG URL and forms, the httpwg tests for Structured Fields, the greenbytes tc2231 cases for `Content-Disposition`, and the examples of each RFC.
 - Typed reading of forms is tested against an independent implementation on generated forms, and its lists against the values that `form::parse` gives each name.
-- The tests run on AArch64, x86_64, i686, big-endian s390x and WebAssembly. Miri runs the portable paths.
+- The tests run on AArch64, x86_64, i686, big-endian s390x and WebAssembly. Miri runs the portable paths and the SSE2, SSSE3 and AVX2 kernels.
+
+## Benchmarks
+
+`pct` was timed beside the other libraries that do the same work, on real and on generated text. The table has the main operations on real lists: the path segments, names and values inside the URLs of popular sites, the whole URLs, their query strings, and the same parts of two lists that were kept apart while the code was tuned, one from a web crawl and one of IRIs beyond ASCII. Each figure is the time of the fastest other library divided by the time of `pct`, so above 1 `pct` is faster. It is the geometric mean over the lists, with the lowest and the highest list in brackets.
+
+| Operation | Inputs | Apple M3 Max | Intel Core i5-8250U |
+|---|---|---|---|
+| Encode into a new `String` | 4 real | **1.65**\* (1.21 to 2.49) Boost.URL 1.93.0 | **1.68**\* (1.33 to 2.18) curl 8.24.0 |
+| Encode, borrowed where nothing changes | 4 real | **4.94**\* (3.42 to 8.21) percent-encoding 2.3.2 | **3.42**\* (1.99 to 6.22) percent-encoding 2.3.2 |
+| Encode at the end of a `String` | 4 real | **4.09**\* (2.74 to 6.23) urlencoding 2.1.3 | **3.00** (2.06 to 4.30) percent-encoding 2.3.2 |
+| Encode into a slice | 4 real | **2.19**\* (1.98 to 2.41) URI-Encode-C | **1.46**\* (1.27 to 1.78) URI-Encode-C |
+| Check the escapes, `Pct::new` | 5 real | **3.87**\* (2.92 to 5.67) parse-net 0.10.0 | **2.55**\* (1.86 to 3.96) parse-net 0.10.0 |
+| Check and decode, `pct::decode` | 5 real | **3.33** (2.42 to 4.21) urldecoder 3.0.0 | **2.58** (1.78 to 3.10) urldecoder 3.0.0 |
+| Decode, invalid escapes kept | 5 real | **2.98**\* (2.26 to 4.30) urlencoding 2.1.3 | **2.29**\* (2.03 to 2.49) urlencoding 2.1.3 |
+| Decode to text, invalid escapes kept | 5 real | **1.64**\* (0.92 to 2.22) urlencoding 2.1.3 | **1.13**\* (0.50 to 1.78) urlencoding 2.1.3 |
+| Read a form and decode its pairs | 2 real | **2.78** (2.50 to 3.09) sorug 0.6.7 (WHATWG) | **2.66** (2.57 to 2.74) sorug 0.6.7 (WHATWG) |
+| Read a form into a map | 2 real | **1.71** (1.62 to 1.81) serde_urlencoded 0.7.1 | **1.72** (1.62 to 1.82) serde_urlencoded 0.7.1 |
+| Write a form | 2 real | **4.67** (4.10 to 5.31) form_urlencoded 1.2.3 | **2.69** (2.26 to 3.20) form_urlencoded 1.2.3 |
+
+The list that decoding to text loses, with 0.92 on the M3 Max and 0.50 on the i5-8250U, holds the short components of IRIs beyond ASCII.
+
+A star marks an operation with an input on which another library is more than 5% faster. Of all operations that were timed, the ones outside the table included, there is no such input for 5 of 16 on the M3 Max, where `pct` is the fastest of the libraries tested on every input, and for 2 more, where it is the fastest or within 5% of it. On the i5-8250U these are 4 of 16 and 2. That holds for these two CPUs, these inputs and these versions.
+
+The next figures count every input of every operation, with pct 4.1.0 as one of the other libraries. On the Apple M3 Max `pct` is more than 5% faster than all of them on 662 of 707 inputs, within 5% of the fastest on 26 and slower on 19. On the Intel Core i5-8250U `pct` is more than 5% faster than all of them on 639 of 707 inputs, within 5% of the fastest on 31 and slower on 37. The table has all inputs where it is slower. Those of the two CPUs stand together, and the number in brackets says how many they are on each.
+
+| Operation | Faster library | Inputs | Apple M3 Max | Intel Core i5-8250U |
+|---|---|---|--:|--:|
+| Encode into a slice | URI-Encode-C | plain text of up to 4 bytes; text beyond ASCII of 24 bytes; text with 100% escaped of 24 bytes; text with 5% escaped of 8 and 12 bytes | 0.74 to 0.93 (2) | 0.43 to 0.90 (10) |
+| Decode to text, invalid escapes kept | urlencoding 2.1.3 | a list kept apart; plain text of up to 4 bytes | 0.70 to 0.92 (3) | 0.50 to 0.92 (4) |
+| Decode at the end of a vector, invalid escapes kept | URI-Encode-C | plain text of 1 and 2 bytes | – | 0.53 to 0.72 (2) |
+| Decode at the end of a vector, invalid escapes kept | urldecoder 3.0.0 | plain text of 48, 64, 128 and 256 bytes | 0.62 to 0.91 (3) | 0.74 to 0.88 (4) |
+| Encode into a new `String` | Boost.URL 1.93.0 | plain text of up to 8 bytes | 0.64 to 0.93 (4) | – |
+| Check the escapes | parse-net 0.10.0 | plain text of 1 byte | 0.88 (1) | 0.64 (1) |
+| Encode, borrowed where nothing changes | percent-encoding 2.3.2 | plain text of up to 4 bytes | 0.65 to 0.69 (2) | 0.73 to 0.88 (3) |
+| Check the escapes | Boost.URL 1.93.0 | plain text of 2 bytes | – | 0.76 (1) |
+| Check and decode into a slice | parse-net 0.10.0 | plain text of 1 byte | – | 0.78 (1) |
+| Decode, invalid escapes kept | urlencoding 2.1.3 | plain text of 1 byte | 0.79 (1) | 0.90 (1) |
+| Check a query, its escapes and characters | fluent-uri 0.4.1 | text beyond ASCII of 24 bytes; plain text of up to 4 bytes; text with 5% escaped of 8 bytes | 0.95 (1) | 0.79 to 0.92 (4) |
+| Decode into a new vector, invalid escapes kept | percent-encoding 2.3.2 | plain text of 1 and 2 bytes | – | 0.79 to 0.85 (2) |
+| Encode into a new `String` | percent-encoding 2.3.2 | plain text of up to 4 bytes | – | 0.83 to 0.94 (3) |
+| Decode at the end of a vector, invalid escapes kept | percent-encoding 2.3.2 | plain text of 1 byte | 0.86 (1) | – |
+| Encode at the end of a `String` | urlencoding 2.1.3 | plain text of 1 byte | 0.90 (1) | – |
+| Decode into a new vector, invalid escapes kept | curl 8.24.0 | text with 1% escaped of 256 bytes | – | 0.93 (1) |
+
+The conditions:
+
+- The other libraries are Boost.URL 1.93.0, curl 8.24.0, fluent-uri 0.4.1, form_urlencoded 1.2.3, parse-net 0.10.0, percent-encoding 2.3.2, serde-querystring 0.3.0, serde_html_form 0.4.2, serde_qs 1.1.3, serde_urlencoded 0.7.1, sorug 0.6.7 (WHATWG), URI-Encode-C, uriparser 1.0.3, urldecoder 3.0.0 and urlencoding 2.1.3. StringZilla, which also encodes and decodes with vector instructions, was not measured.
+- sorug, marked WHATWG, reads forms by the URL Standard of browsers, as `pct::form` does.
+- Every library encodes with the `unreserved` set of RFC 3986, the one set that all of them have.
+- The Intel CPU runs at a fixed 1.6 GHz without turbo, which makes its memory look faster than it is at full clock. In one pass with turbo on, the mean over all operations was 1.94 in place of 2.01.
+- The Rust code is built with rustc 1.101.0, fat LTO, one codegen unit and no flags for the CPU, so each library uses the vector instructions that it finds at run time. The C and C++ libraries are built with `-O3 -DNDEBUG`, on Intel also with `-march=x86-64-v3`. Their time includes the call from Rust, 0.8 ns on the M3 Max and 3.8 ns on the i5-8250U, which weighs on the shortest text.
+- `pct` chooses between AVX2, SSSE3 and SSE2 at run time. With all operations taken together, the fastest other library on each input takes 2.01 times as long as `pct` at AVX2, 1.91 times with `pct` held to SSSE3 and 1.58 times with `pct` held to SSE2. The mean over the lists falls below 1 for no operation at SSSE3 and for "Encode into a slice" (0.82), "Encode into a new `String`" (0.99) and "Check a query, its escapes and characters" (0.99) at SSE2. This is the same i5-8250U with `pct` held to a level, the others keep AVX2, and no older CPU was measured.
+- Each figure is the median of 4 passes with 10 samples of 5 ms on the M3 Max and of 8 passes with 12 samples of 6 ms on the i5-8250U. Every pass on the i5-8250U has the functions of the program in another order. Two builds of the same code differ by 0.3% in the median and by less than 4.4% in nine of ten cases on the M3 Max, and by 0.3% in the median and by less than 2.2% in nine of ten cases on the i5-8250U. On the M3 Max the system was indexing files in the background, and small programs of their own gave times up to 14% away from the ones here. So a figure close to 1 for a call of a few nanoseconds is uncertain.
+- Text that one library refuses, or that it answers in another way, is left out for all of them. That happened in 19 of 707 pairs of an operation and a list. The most, 41% of the inputs, left "Check a query, its escapes and characters" on a list kept apart.
+- Measured on 28 December 2026 with `pct` at commit `0d28d64`. The figures for SSE2 were taken just before that level began to zero two small buffers, which adds a few percent to the time of most short text.
 
 ## Scope
 
