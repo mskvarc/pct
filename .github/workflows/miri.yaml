@@ -47,3 +47,38 @@ jobs:
       - run: cargo "+$NIGHTLY" miri test --all-features --lib --locked -- ${{ matrix.filters }}
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
+
+  # The x86 kernels, which take the place of the portable loops under this cfg: the tests that reach their stores through
+  # pointers. The features are those of the target, since Miri has no CPU to ask.
+  kernels:
+    name: cargo miri test (kernels, ${{ matrix.target }}, ${{ matrix.features }})
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            features: +ssse3
+          - target: x86_64-unknown-linux-gnu
+            features: +avx2,+popcnt
+          - target: i686-unknown-linux-gnu
+            features: +ssse3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly with Miri
+        run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}-${{ matrix.features }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: >-
+          cargo "+$NIGHTLY" miri test --all-features --lib --locked --target ${{ matrix.target }} --
+          a_run_of_escapes texts_of_changing whole_outputs no_length_starts
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          RUSTFLAGS: --cfg pct_miri_simd -C target-feature=${{ matrix.features }}
+          # A development dependency compiles C, which nothing links here.
+          CC_i686_unknown_linux_gnu: clang
+          CFLAGS_i686_unknown_linux_gnu: --target=i686-unknown-linux-gnu

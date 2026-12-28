@@ -1,11 +1,14 @@
 //! A caller's slice as the end of an output, which can run out of room, and the short copies that fill it.
 
+use crate::scan::Room;
+
 /// Copies `bytes` into `out` from `at` and returns the end, or `at` unchanged when they do not fit. Slices shorter than
 /// 16 bytes are copied as two words that overlap, since a call to `memcpy` for each escape costs more than the copy,
 /// and slices of 16 to 256 bytes as 16-byte chunks, the last overlapping the one before, since `memcpy` branches on the
-/// length and those branches mispredict when lengths vary.
+/// length and those branches mispredict when lengths vary. The bytes are of any type of one byte, so that they may also
+/// be ones that are not initialised.
 #[inline]
-pub(crate) fn copy_into(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+pub(crate) fn copy_into<T: Copy>(out: &mut [T], at: usize, bytes: &[T]) -> usize {
     let Some(slot) = out.get_mut(at..at + bytes.len()) else {
         return at;
     };
@@ -29,7 +32,7 @@ pub(crate) fn copy_into(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
 /// Copies `bytes`, shorter than 16 bytes, into `slot`, of the same length: two words of eight, four or two bytes that
 /// overlap, or the one byte. A loop of bytes compiles to a call to `memcpy`, which costs more than this.
 #[inline]
-const fn copy_short(slot: &mut [u8], bytes: &[u8]) {
+const fn copy_short<T: Copy>(slot: &mut [T], bytes: &[T]) {
     if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
         let (first, last) = (*first, *last);
         if let Some(to) = slot.first_chunk_mut::<8>() {
@@ -59,10 +62,10 @@ const fn copy_short(slot: &mut [u8], bytes: &[u8]) {
     }
 }
 
-/// A caller's slice, filled from the start.
+/// Room for an output, such as a caller's slice, filled from the start.
 pub(crate) struct SliceSink<'a> {
-    /// The caller's slice, of which the first `len` bytes are written.
-    out: &'a mut [u8],
+    /// The room, of which the first `len` bytes are written.
+    out: Room<'a>,
     /// How many bytes are filled.
     len: usize,
 }
@@ -72,39 +75,53 @@ pub(crate) struct NoRoom;
 
 impl<'a> SliceSink<'a> {
     /// An empty sink over `out`.
+    #[inline]
     pub(crate) const fn new(out: &'a mut [u8]) -> SliceSink<'a> {
-        SliceSink { out, len: 0 }
+        SliceSink::over(Room::of(out))
+    }
+
+    /// An empty sink over `room`.
+    #[inline]
+    pub(crate) const fn over(room: Room<'a>) -> SliceSink<'a> {
+        SliceSink { out: room, len: 0 }
     }
 
     /// How many bytes are filled.
+    #[inline]
     pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
     /// The bytes not yet filled, for a writer that then counts what it wrote with [`advance`](SliceSink::advance).
-    pub(crate) fn room(&mut self) -> &mut [u8] {
-        self.out.get_mut(self.len..).unwrap_or_default()
+    #[inline]
+    pub(crate) fn room(&mut self) -> Room<'_> {
+        self.out.past(self.len)
     }
 
     /// Counts `len` more bytes of the room as filled.
-    pub(crate) fn advance(&mut self, len: usize) {
+    ///
+    /// # Safety
+    ///
+    /// They were written: a decoding into a vector takes [`len`](SliceSink::len) for the length of the vector.
+    #[expect(unsafe_code, reason = "the bytes may not be initialised")]
+    #[inline]
+    pub(crate) unsafe fn advance(&mut self, len: usize) {
         self.len = (self.len + len).min(self.out.len());
     }
 
     /// Appends `bytes`.
     #[inline]
     pub(crate) fn put(&mut self, bytes: &[u8]) -> Result<(), NoRoom> {
-        if bytes.len() > self.out.len().saturating_sub(self.len) {
-            return Err(NoRoom);
-        }
-        self.len = copy_into(self.out, self.len, bytes);
+        self.len = self.out.copy(self.len, bytes).ok_or(NoRoom)?;
         Ok(())
     }
 
     /// Appends `byte`.
     #[inline]
     pub(crate) fn push(&mut self, byte: u8) -> Result<(), NoRoom> {
-        *self.out.get_mut(self.len).ok_or(NoRoom)? = byte;
+        if !self.out.word(self.len, &[byte]) {
+            return Err(NoRoom);
+        }
         self.len += 1;
         Ok(())
     }

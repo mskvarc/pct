@@ -45,21 +45,27 @@ impl GuardedPage {
         GuardedPage { base, page }
     }
 
-    /// `input` copied against `edge` of the readable page.
-    fn place(&mut self, input: &[u8], edge: Edge) -> &[u8] {
-        assert!(input.len() <= self.page);
+    /// `len` bytes against `edge` of the readable page.
+    fn room(&mut self, len: usize, edge: Edge) -> &mut [u8] {
+        assert!(len <= self.page);
         let offset = match edge {
-            Edge::End => 2 * self.page - input.len(),
+            Edge::End => 2 * self.page - len,
             Edge::Start => self.page,
         };
-        #[expect(unsafe_code, reason = "writes the input into the readable page and borrows it from there")]
-        // SAFETY: `offset..offset + input.len()` lies in the readable and writable middle page, which lives as long as
-        // `self`, and the returned slice borrows `self` mutably, so no other write overlaps it.
+        #[expect(unsafe_code, reason = "borrows bytes of the page that can be read and written")]
+        // SAFETY: `offset..offset + len` lies in the readable and writable middle page, which the mapping has set to
+        // zero and which lives as long as `self`, and the returned slice borrows `self` mutably, so no other access
+        // overlaps it.
         unsafe {
-            let start = self.base.add(offset);
-            ptr::copy_nonoverlapping(input.as_ptr(), start, input.len());
-            slice::from_raw_parts(start, input.len())
+            slice::from_raw_parts_mut(self.base.add(offset), len)
         }
+    }
+
+    /// `input` copied against `edge` of the readable page.
+    fn place(&mut self, input: &[u8], edge: Edge) -> &[u8] {
+        let room = self.room(input.len(), edge);
+        room.copy_from_slice(input);
+        room
     }
 }
 
@@ -95,8 +101,15 @@ fn scan_everything(bytes: &[u8]) -> Vec<String> {
         format!("{:?}", form::Field::new(bytes).decode()),
         format!("{:?}", pct::decode(bytes).map_err(|error| error.index())),
     ];
+    let mut out = b"before".to_vec();
+    pct::decode_lenient(bytes).decode_into(&mut out);
+    seen.push(format!("{out:?}"));
     if let Ok(text) = str::from_utf8(bytes) {
-        seen.push(whatwg::COMPONENT.encode(text).collect::<String>());
+        let encoded = whatwg::COMPONENT.encode(text);
+        let mut out = String::from("before");
+        encoded.encode_into(&mut out);
+        seen.push(format!("{} {} {out}", encoded.encoded_len(), encoded.to_string()));
+        seen.push(encoded.collect::<String>());
         seen.push(rfc3986::UNRESERVED.encoder().encode_bytes(bytes).collect::<String>());
         seen.push(format!("{:?}", Pct::new_in(text, &rfc3986::PATH).map_err(|error| error.index())));
         if let Ok(pct) = Pct::new(text) {
@@ -118,6 +131,42 @@ fn no_scanner_reads_past_either_end_of_its_input() {
             for edge in [Edge::End, Edge::Start] {
                 let placed = page.place(&input, edge);
                 assert_eq!(scan_everything(placed), expected, "{len} {pattern:?} {edge:?}");
+            }
+        }
+    }
+}
+
+/// Texts of `len` bytes that need an escape for none, for all, or for some of their bytes, in turns or in stretches.
+fn texts(len: usize) -> [String; 5] {
+    let stretches = "plain text that needs few escapes / and then \u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{b}\u{c}\u{e}\u{f}".repeat(3);
+    ["a", " ", "a ", "abcdefg+", &stretches].map(|pattern| pattern.chars().cycle().take(len).collect())
+}
+
+#[test]
+fn no_kernel_writes_past_either_end_of_a_slice() {
+    let (mut source, mut target) = (GuardedPage::new(), GuardedPage::new());
+    for len in 0..=300 {
+        for text in texts(len) {
+            let expected = whatwg::COMPONENT.encode(&text).collect::<String>();
+            let encoded = Pct::new(&expected).unwrap();
+            for edge in [Edge::End, Edge::Start] {
+                let input = str::from_utf8(source.place(text.as_bytes(), edge)).unwrap();
+                // Exact room, room to spare, and a byte too few.
+                for room in [expected.len(), expected.len() + 7, expected.len().saturating_sub(1)] {
+                    let out = target.room(room, edge);
+                    let written = whatwg::COMPONENT.encode(input).encode_to_slice(out).ok();
+                    assert_eq!(written, (room >= expected.len()).then_some(expected.len()), "{text:?}");
+                    if room >= expected.len() {
+                        assert_eq!(target.room(room, edge).get(..expected.len()), Some(expected.as_bytes()), "{text:?}");
+                    }
+                }
+                for room in [text.len(), text.len() + 7, text.len().saturating_sub(1)] {
+                    let decoded = encoded.decode_to_slice(target.room(room, edge)).ok();
+                    assert_eq!(decoded, (room >= text.len()).then_some(text.len()), "{text:?}");
+                    if room >= text.len() {
+                        assert_eq!(target.room(room, edge).get(..text.len()), Some(text.as_bytes()), "{text:?}");
+                    }
+                }
             }
         }
     }

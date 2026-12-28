@@ -1,8 +1,9 @@
-//! Output in a buffer on the stack as a new vector or string. The scanners write short output into such a buffer, whose
+//! Output in a buffer on the stack as a new vector. The scanners write short output into such a buffer, whose
 //! size is a constant, and it is then copied whole and cut to the output.
 
-use crate::scan::{HighBytes, room_for};
-use alloc::{string::String, vec::Vec};
+use crate::scan::{room::initialised, room_for, written};
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 /// The capacity of the vector for an output copied from a buffer of `copied` bytes.
 ///
@@ -20,17 +21,42 @@ const fn capacity(copied: usize) -> usize {
 
 /// The first `len` bytes of `out` in a new vector, by a copy of a fixed length. A `len` past `out` is meaningless, from
 /// input that breaks the precondition of the mode that checks nothing, and gives an empty one.
+///
+/// # Safety
+///
+/// The first `len` bytes of `out` are initialised, if it has that many.
 #[expect(clippy::inline_always, reason = "the copy is made with the vectors of the function around it")]
 #[inline(always)]
-pub(crate) fn new_vector<const ROOM: usize>(out: &[u8; ROOM], len: usize) -> Vec<u8> {
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+pub(crate) unsafe fn written_vector<const ROOM: usize>(out: &[MaybeUninit<u8>; ROOM], len: usize) -> Vec<u8> {
     // Asked before the allocation, so that the length is one value across its call.
     if len > ROOM {
         return Vec::new();
     }
     let mut octets = Vec::with_capacity(const { capacity(ROOM) });
-    octets.extend_from_slice(out);
-    octets.truncate(len);
+    if let Some(slot) = octets.spare_capacity_mut().first_chunk_mut::<ROOM>() {
+        *slot = *out;
+    }
+    // SAFETY: the vector has the capacity for `ROOM` bytes, of which `len` are at most, and the caller says that these
+    // are initialised in what was copied there.
+    unsafe {
+        octets.set_len(len);
+    }
     octets
+}
+
+/// [`written_vector`] of a buffer that is initialised to its end.
+#[expect(clippy::inline_always, reason = "as for `written_vector`")]
+#[inline(always)]
+pub(crate) fn new_vector<const ROOM: usize>(out: &[u8; ROOM], len: usize) -> Vec<u8> {
+    let Some(out) = initialised(out).first_chunk::<ROOM>() else {
+        return Vec::new();
+    };
+    #[expect(unsafe_code, reason = "a new vector of initialised bytes")]
+    // SAFETY: every byte of `out` is initialised.
+    unsafe {
+        written_vector(out, len)
+    }
 }
 
 /// The first `len` bytes of `out`, an output that is mostly much shorter than the buffer, in a new vector: of the
@@ -39,31 +65,24 @@ pub(crate) fn new_vector<const ROOM: usize>(out: &[u8; ROOM], len: usize) -> Vec
 ///
 /// The copy is then of a fixed length, where one of the exact length is a call to `memcpy`, and the size of the
 /// allocation is predicted from the branch rather than waited for.
-#[expect(clippy::inline_always, reason = "as for `new_vector`")]
+///
+/// # Safety
+///
+/// The first `len` bytes of `out` are initialised, and it has that many.
+#[expect(clippy::inline_always, reason = "as for `written_vector`")]
 #[inline(always)]
-pub(crate) fn new_short_vector<const ROOM: usize>(out: &[u8; ROOM], len: usize) -> Vec<u8> {
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+pub(crate) unsafe fn new_short_vector<const ROOM: usize>(out: &[MaybeUninit<u8>; ROOM], len: usize) -> Vec<u8> {
     match (out.first_chunk::<16>(), out.first_chunk::<32>(), out.first_chunk::<48>()) {
-        (Some(out), _, _) if len <= 16 => new_vector(out, len),
-        (_, Some(out), _) if len <= 32 => new_vector(out, len),
-        (_, _, Some(out)) if len <= 48 => new_vector(out, len),
+        // SAFETY: the caller says that the first `len` bytes are initialised.
+        (Some(out), _, _) if len <= 16 => unsafe { written_vector(out, len) },
+        // SAFETY: as above.
+        (_, Some(out), _) if len <= 32 => unsafe { written_vector(out, len) },
+        // SAFETY: as above.
+        (_, _, Some(out)) if len <= 48 => unsafe { written_vector(out, len) },
         // At most sixteen bytes of input spell at most 48.
         _ if ROOM <= room_for(1) => Vec::new(),
-        _ => out.get(..len).unwrap_or(out).to_vec(),
-    }
-}
-
-/// `output`, what a backend wrote for a class that treats non-ASCII bytes as `high` says, as a string.
-#[inline]
-pub(crate) fn text_of(output: Vec<u8>, high: HighBytes) -> String {
-    match high {
-        HighBytes::Stop => {
-            debug_assert!(output.is_ascii(), "the output of a class that stops at every non-ASCII byte holds {output:?}");
-            #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
-            // SAFETY: the callers pass the output of a class that stops at every non-ASCII byte: bytes the class passed,
-            // escapes and `+`, all below 0x80, and every sequence of bytes below 0x80 is UTF-8.
-            let text = unsafe { String::from_utf8_unchecked(output) };
-            text
-        }
-        HighBytes::Pass => String::from_utf8(output).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        // SAFETY: as above.
+        _ => unsafe { written(out, len) }.to_vec(),
     }
 }

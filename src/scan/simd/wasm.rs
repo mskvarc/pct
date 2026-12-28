@@ -14,30 +14,33 @@ use crate::scan::{
     AsciiBits,
     Escapes,
     HighBytes,
+    Room,
     ScanClass,
+    Slot,
     Spelling,
     mode::Mode,
     simd::{
         decoder::{self, Stored},
         encoder,
         stops,
+        tables::{EIGHTS, FOURS, compaction_of, eight_len, four_len, kept_of},
         validator,
-        vector::{BIT, DecodeLanes, Expand, Lookup, Vector, Words},
+        vector::{BIT, Compact, DecodeLanes, Expand, Lookup, Vector, Words},
+        wide::Pair,
     },
 };
 #[cfg(feature = "alloc")]
 use crate::scan::{DecodeWhole, simd::split};
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, short_check, spelled_small},
     room_for,
 };
-#[cfg(feature = "alloc")]
-use alloc::string::String;
-#[cfg(any(test, pct_fuzzing))]
+#[cfg(any(feature = "alloc", test))]
 use alloc::vec::Vec;
 use core::arch::wasm32::{
     i8x16_shuffle,
+    i32x4_shuffle,
     i64x2_shuffle,
     u8x16_all_true,
     u8x16_bitmask,
@@ -50,13 +53,19 @@ use core::arch::wasm32::{
     u8x16_shr,
     u8x16_splat,
     u8x16_sub,
+    u8x16_sub_sat,
     u8x16_swizzle,
+    u16x8_extadd_pairwise_u8x16,
+    u32x4_extadd_pairwise_u16x8,
+    u32x4_extract_lane,
     u64x2,
     v128,
     v128_and,
+    v128_andnot,
     v128_any_true,
     v128_bitselect,
     v128_load,
+    v128_not,
     v128_or,
     v128_store,
     v128_store64_lane,
@@ -163,6 +172,19 @@ impl Lookup for Simd128 {
     fn high(self) -> Simd128 {
         Simd128(u8x16_ge(self.0, u8x16_splat(0x80)))
     }
+
+    #[inline(always)]
+    fn less(self, other: Simd128) -> Simd128 {
+        Simd128(u8x16_sub(self.0, other.0))
+    }
+
+    #[inline(always)]
+    fn total(self) -> usize {
+        let pairs = u16x8_extadd_pairwise_u8x16(self.0);
+        let fours = u32x4_extadd_pairwise_u16x8(pairs);
+        let sum = u32x4_extract_lane::<0>(fours) + u32x4_extract_lane::<1>(fours) + u32x4_extract_lane::<2>(fours) + u32x4_extract_lane::<3>(fours);
+        sum as usize
+    }
 }
 
 impl Words for Simd128 {
@@ -197,37 +219,110 @@ impl Expand for Simd128 {
     }
 
     #[inline(always)]
-    fn shuffle(low: Simd128, high: Simd128, index: Simd128) -> Simd128 {
-        // `swizzle` gives zero for an index of 16 or more, so the indices 16 to 31 pick nothing from `low`, and after
-        // subtracting 16 the indices 0 to 15 wrap past 240 and pick nothing from `high`.
-        Simd128(v128_or(
-            u8x16_swizzle(low.0, index.0),
-            u8x16_swizzle(high.0, u8x16_sub(index.0, u8x16_splat(16))),
-        ))
-    }
-
-    #[inline(always)]
-    fn upper(self) -> Simd128 {
-        Simd128(i64x2_shuffle::<1, 1>(self.0, self.0))
-    }
-
-    #[inline(always)]
-    fn store_low(self, out: &mut [u8; 8]) {
-        #[expect(unsafe_code, reason = "`v128_store64_lane` writes through a pointer")]
-        // SAFETY: the array is the eight writable bytes that `v128_store64_lane` writes, and it needs no alignment.
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn store_at(self, out: *mut u8) {
+        // SAFETY: the caller has sixteen writable bytes from `out` on, and `v128_store` needs no alignment.
         unsafe {
-            v128_store64_lane::<0>(self.0, out.as_mut_ptr().cast());
+            v128_store(out.cast(), self.0);
         }
     }
 
     #[inline(always)]
-    fn store(self, out: &mut [u8; 16]) {
-        #[expect(unsafe_code, reason = "`v128_store` writes through a pointer")]
-        // SAFETY: the array is sixteen writable bytes, and `v128_store` needs no alignment.
-        unsafe {
-            v128_store(out.as_mut_ptr().cast(), self.0);
-        }
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn spell(self, digits: Simd128, kept: u64, out: *mut u8) -> usize {
+        // For every four bytes one vector with all that their output is made of: the bytes, their high digits, their
+        // low digits and `%`.
+        let (high, low) = self.digits(digits);
+        let percent = u8x16_splat(b'%');
+        let (front, back) = (i32x4_shuffle::<0, 4, 1, 5>(self.0, high.0), i32x4_shuffle::<2, 6, 3, 7>(self.0, high.0));
+        let (front_low, back_low) = (i32x4_shuffle::<0, 4, 1, 5>(low.0, percent), i32x4_shuffle::<2, 6, 3, 7>(low.0, percent));
+        let fours = [
+            i64x2_shuffle::<0, 2>(front, front_low),
+            i64x2_shuffle::<1, 3>(front, front_low),
+            i64x2_shuffle::<0, 2>(back, back_low),
+            i64x2_shuffle::<1, 3>(back, back_low),
+        ];
+        let [first, second, ..] = kept.to_le_bytes();
+        // SAFETY: the caller's promise is the same.
+        unsafe { spell_fours(fours, [first & 0x0F, first >> 4, second & 0x0F, second >> 4], out) }
     }
+
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    #[inline(always)]
+    unsafe fn spell_kept(self, lanes: Simd128, digits: Simd128, kept: u64, out: *mut u8) -> usize {
+        // An escaped byte is not needed itself, so its low digit takes its place, and one source holds all that eight
+        // bytes spell but the `%`.
+        let (high, low) = self.digits(digits);
+        let (front, back) = Simd128(v128_bitselect(self.0, low.0, lanes.0)).halves(high);
+        let [first, second, ..] = kept.to_le_bytes();
+        // SAFETY: the caller has room for 32 bytes from where the output of the last eight lanes starts, which is no
+        // earlier than here.
+        let len = unsafe { spell_merged(front, first, out) };
+        // SAFETY: the output of the last eight lanes starts here, and the caller has room for 32 bytes.
+        let more = unsafe { spell_merged(back, second, out.add(len)) };
+        len + more
+    }
+
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn spell_eight(self, digits: Simd128, kept: u8, out: *mut u8) -> usize {
+        let (high, low) = self.digits(digits);
+        let front = i32x4_shuffle::<0, 4, 1, 5>(self.0, high.0);
+        let front_low = i32x4_shuffle::<0, 4, 1, 5>(low.0, u8x16_splat(b'%'));
+        let fours = [i64x2_shuffle::<0, 2>(front, front_low), i64x2_shuffle::<1, 3>(front, front_low)];
+        // SAFETY: the caller's promise is the same.
+        unsafe { spell_fours(fours, [kept & 0x0F, kept >> 4], out) }
+    }
+}
+
+/// Writes the output of eight bytes to `out` and returns its length: the entry of [`EIGHTS`] for `kept`, the bytes that
+/// stay, picks it from `merged`, each byte or its low digit and all high digits.
+///
+/// # Safety
+///
+/// The 32 bytes from `out` on are writable.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+#[inline(always)]
+unsafe fn spell_merged(merged: Simd128, kept: u8, out: *mut u8) -> usize {
+    #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
+    let entry = &EIGHTS.0[usize::from(kept)];
+    let [front, back] = entry;
+    // The index `0xFF` picks zero, and is the only one above 218 from which this subtraction leaves anything, a `%`.
+    let spelled = |order: Simd128| merged.pick(order).or(Simd128(u8x16_sub_sat(order.0, u8x16_splat(0xFF - b'%'))));
+    // SAFETY: the caller has 32 writable bytes from `out` on.
+    unsafe {
+        spelled(merged.load(front)).store_at(out);
+    }
+    // SAFETY: as above.
+    unsafe {
+        spelled(merged.load(back)).store_at(out.add(16));
+    }
+    eight_len(entry)
+}
+
+/// Writes the output of `N` groups of four bytes to `out` in order and returns its length. Each of `fours` holds four
+/// bytes, their high digits, their low digits and `%`, and its mask marks the bytes that stay.
+///
+/// # Safety
+///
+/// The bytes from `out` on that the lanes before the last eight give, and 32 more, are writable.
+#[inline(always)]
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+unsafe fn spell_fours<const N: usize>(fours: [v128; N], masks: [u8; N], out: *mut u8) -> usize {
+    let mut len = 0;
+    for (four, mask) in fours.into_iter().zip(masks) {
+        let four = Simd128(four);
+        #[expect(clippy::indexing_slicing, reason = "four bits index one of the sixteen entries")]
+        let order = &FOURS.0[usize::from(mask & 0x0F)];
+        let spelled = four.pick(four.load(order));
+        // SAFETY: the caller has room for 32 bytes from where the output of the last eight bytes starts. These four are
+        // before those or among them, and in the latter case start at most twelve bytes further on.
+        unsafe {
+            spelled.store_at(out.add(len));
+        }
+        len += four_len(order);
+    }
+    len
 }
 
 impl DecodeLanes for Simd128 {
@@ -278,6 +373,66 @@ impl DecodeLanes for Simd128 {
     }
 }
 
+impl Compact for Simd128 {
+    #[inline(always)]
+    fn compaction(self, dropped: [u8; 2]) -> Simd128 {
+        let [front, back] = compaction_of(dropped);
+        self.words(front, back)
+    }
+
+    #[inline(always)]
+    fn digit(self, checks: bool) -> Simd128 {
+        let value = self.hex_value();
+        // A lane that is no digit is 255, far from the value of any.
+        if checks { value.or(Simd128(v128_not(self.hex().0))) } else { value }
+    }
+
+    #[inline(always)]
+    fn both_digits(first: Simd128, second: Simd128) -> Simd128 {
+        Simd128(u8x16_lt(first.or(second).0, u8x16_splat(16)))
+    }
+
+    #[inline(always)]
+    fn faults(self, first: Simd128, second: Simd128, so_far: Simd128) -> Simd128 {
+        so_far.or(Simd128(v128_andnot(self.0, Simd128::both_digits(first, second).0)))
+    }
+
+    #[inline(always)]
+    fn any_fault(self) -> bool {
+        self.any()
+    }
+
+    #[expect(unsafe_code, reason = "`v128_load` reads through a pointer")]
+    #[inline(always)]
+    unsafe fn load_at(self, from: *const u8) -> Simd128 {
+        // SAFETY: the caller has sixteen readable bytes from `from` on, and `v128_load` needs no alignment.
+        Simd128(unsafe { v128_load(from.cast()) })
+    }
+
+    #[inline(always)]
+    fn before(self, previous: Simd128) -> Simd128 {
+        Simd128(i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+            previous.0, self.0,
+        ))
+    }
+
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn compact(self, dropped: [u8; 2], out: *mut u8) -> usize {
+        let lanes = self.pick(self.compaction(dropped));
+        let [len, more] = dropped.map(kept_of);
+        // SAFETY: the caller has sixteen writable bytes from `out` on, of which this writes the first eight.
+        unsafe {
+            v128_store64_lane::<0>(lanes.0, out.cast());
+        }
+        // SAFETY: the first half gave at most eight bytes, so eight more are writable from the end of its output on.
+        unsafe {
+            v128_store64_lane::<1>(lanes.0, out.add(len).cast());
+        }
+        len + more
+    }
+}
+
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
 pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
     stops::find_stop(Simd128::new(), hay, class)
@@ -323,22 +478,28 @@ fn stops_medium(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
     stops::stops_medium(Simd128::new(), src, ascii, high)
 }
 
-/// Escapes `src` into `out` as `escapes` says, sixteen bytes at a time and the end of the input too, and returns how
-/// many bytes it read and wrote.
-pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
-    encoder::encode(Simd128::new(), src, escapes, out)
+/// Escapes `src`, 32 bytes or more, into `room` as `escapes` says, and returns how many bytes it read and wrote. With
+/// `fits` it asks at no step whether there is room.
+///
+/// # Safety
+///
+/// `fits` is false, or the output of `src` and [`SLACK`](crate::scan::room::SLACK) bytes more fit `room`.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+pub(crate) unsafe fn encode(src: &[u8], escapes: &Escapes, room: &mut Room<'_>, fits: bool) -> (usize, usize) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { encoder::encode(Pair::new(Simd128::new()), src, escapes, room, fits) }
 }
 
 /// Escapes the bytes of `src`, which fills `N` sixteens, that `stops` marks, as `spelling` says, into `out`, and
 /// returns the length of the output.
-pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
-    encoder::escape_small::<_, N, ROOM>(Simd128::new(), src, stops, spelling, out)
+pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling, out: Slot<'_, ROOM>) -> usize {
+    encoder::escape_small::<_, N, ROOM>(Pair::new(Simd128::new()), src, stops, spelling, out)
 }
 
-/// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into a new string.
+/// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into a new vector.
 #[cfg(feature = "alloc")]
 #[inline(always)]
-pub(crate) fn escape_to_string(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling) -> String {
+pub(crate) fn escape_to_vec(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling) -> Vec<u8> {
     if src.len() <= 16 {
         escape_one(src, stops, spelling)
     } else {
@@ -346,18 +507,18 @@ pub(crate) fn escape_to_string(src: &[u8], stops: u64, _ascii: AsciiBits, spelli
     }
 }
 
-/// [`escape_to_string`] of at most sixteen bytes, out of line, so that it saves its own registers alone.
+/// [`escape_to_vec`] of at most sixteen bytes, out of line, so that it saves its own registers alone.
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn escape_one(src: &[u8], stops: u64, spelling: Spelling) -> String {
-    encoder::escape_one(Simd128::new(), src, stops, spelling)
+fn escape_one(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
+    encoder::escape_one(Pair::new(Simd128::new()), src, stops, spelling)
 }
 
-/// [`escape_to_string`] of 17 to 63 bytes, out of line for the same reason.
+/// [`escape_to_vec`] of 17 to 63 bytes, out of line for the same reason.
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn escape_more(src: &[u8], stops: u64, spelling: Spelling) -> String {
-    encoder::escape_more(Simd128::new(), src, stops, spelling)
+fn escape_more(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
+    encoder::escape_more(Pair::new(Simd128::new()), src, stops, spelling)
 }
 
 /// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check.
@@ -422,7 +583,7 @@ fn decode_sixteens<M: Mode, F: Stored, const N: usize>(finish: F) -> F::Answer {
 /// Decodes the input of `finish`, 64 bytes or more, in which nothing changes before `first`, in mode `M`.
 #[inline(never)]
 pub(crate) fn decode_long<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
-    decoder::decode_long::<_, M, F>(Simd128::new(), finish, first)
+    decoder::decode_long::<_, M, F>(Pair::new(Simd128::new()), finish, first)
 }
 
 /// Each entry point of the backend beside the dispatch, for the tests and fuzz targets that compare backends.
@@ -435,9 +596,17 @@ pub(crate) fn variants() -> Variants {
                 stops,
                 ascii,
                 spelling,
-                out.first_chunk_mut()?
+                Room::of(out).slot()?
             )))
         })
+    };
+    let kernel: Encode = |src, escapes, room| {
+        let fits = fits(src, escapes, room);
+        #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+        // SAFETY: `fits` says that the output and the slack fit.
+        unsafe {
+            encode(src, escapes, room, fits)
+        }
     };
     let validates: [(&str, Validate); 2] = [
         ("simd128_short", |bytes| short_check(validate_short, validate_medium, bytes)),
@@ -448,7 +617,7 @@ pub(crate) fn variants() -> Variants {
         find_stop_shorts: Vec::from([("simd128", find_stop_short as FindStop)]),
         count_stop_shorts: Vec::from([("simd128", count_stops_short as CountStops)]),
         count_stops: Vec::from([("simd128", count_stops as CountStops)]),
-        encodes: Vec::from([("simd128", encode as Encode)]),
+        encodes: Vec::from([("simd128", kernel)]),
         encode_shorts: Vec::from([("simd128", small)]),
         validates: Vec::from(validates),
     }

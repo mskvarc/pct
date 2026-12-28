@@ -42,9 +42,9 @@ macro_rules! feature_call {
 
 #[cfg(feature = "alloc")]
 use crate::scan::split::{Sequence, sequence};
-use crate::scan::{AsciiBits, Filled, Spelling, mode::Valid, room_for, scalar};
+use crate::scan::{AsciiBits, Escapes, Filled, Room, Slot, Spelling, mode::Valid, room_for, scalar};
 #[cfg(feature = "alloc")]
-use alloc::string::String;
+use alloc::vec::Vec;
 
 pub(crate) mod decoder;
 pub(crate) mod encoder;
@@ -54,27 +54,31 @@ pub(crate) mod neon;
 #[cfg(feature = "alloc")]
 pub(crate) mod split;
 pub(crate) mod stops;
+mod tables;
 pub(crate) mod validator;
 mod vector;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm;
+mod wide;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) mod x86;
 
 /// The scalar loops that the SSE2 level takes count as used in every build of a vector backend: NEON and SIMD128 take
 /// them only in the tests that compare the backends.
-const _: (Decode, EscapeSmall) = (scalar::decode::<Valid>, scalar::escape_small::<{ room_for(4) }>);
+const _: (Decode, Encode, EscapeSmall) = (scalar::decode::<Valid>, scalar::encode, scalar::escape_small::<{ room_for(4) }>);
 /// The same for the one that needs an allocator.
 #[cfg(feature = "alloc")]
-const _: fn(&[u8], AsciiBits, Spelling) -> String = scalar::escape_to_string;
+const _: fn(&[u8], AsciiBits, Spelling) -> Vec<u8> = scalar::escape_to_vec;
 /// The splitter of the portable backend counts as used too: a vector backend takes it only in the tests that compare
 /// its own with it.
 #[cfg(feature = "alloc")]
 const _: fn(&[u8]) -> Sequence = sequence;
-/// A decoder into a slice.
-type Decode = fn(&[u8], &mut [u8]) -> Filled;
+/// A decoder of long input.
+type Decode = fn(&[u8], &mut Room<'_>) -> Filled;
+/// An escaping of long input.
+type Encode = fn(&[u8], &Escapes, &mut Room<'_>) -> (usize, usize);
 /// An escaping of short input.
-type EscapeSmall = fn(&[u8], AsciiBits, Spelling, &mut [u8; room_for(4)]) -> usize;
+type EscapeSmall = fn(&[u8], AsciiBits, Spelling, Slot<'_, { room_for(4) }>) -> usize;
 
 /// The backend of this architecture.
 #[cfg(target_arch = "aarch64")]

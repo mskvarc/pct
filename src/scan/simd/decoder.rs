@@ -1,15 +1,19 @@
-//! Decoding in blocks of up to 64 bytes: every byte is classified once, the escapes of a block are one mask, and the
-//! whole operation, its allocation included, runs inside one function compiled with the vector's feature.
+//! Decoding: input shorter than 64 bytes as one block, and longer input a step of 32 bytes at a time. The whole
+//! operation, its allocation included, runs inside one function compiled with the vector's feature.
 //!
 //! A block is one to four sixteens that hold the input in order, with zeros past its end. A zero is no `%`, no `+` and
-//! no digit, so it comes out as a literal after the output, and the output is shorter by the zeros. For each block:
+//! no digit, so it comes out as a literal after the output, and the output is shorter by the zeros. For each block, or
+//! step:
 //!
 //! - the lanes equal to `%` become one mask, and a block without one stays as it is;
 //! - each lane gets its value as a hex digit once, and an escape's two digits come from that vector moved down by one
 //!   and by two lanes, not from two more loads that are classified again;
-//! - the lanes that hold digits, `found << 1 | found << 2`, are dropped by one table lookup and one shuffle for every
-//!   eight lanes, whose output is one store of eight bytes. So a block of `N` sixteens never writes past `16 * N` bytes,
-//!   the most it can hold, and needs no room beyond that.
+//! - the lanes that hold digits, `found << 1 | found << 2`, are dropped by one shuffle of the vector, whose order comes
+//!   from one table lookup for every eight lanes. Each eight lanes are one store of eight bytes. So a block of `N`
+//!   sixteens never writes past `16 * N` bytes, the most it can hold, and needs no room beyond that.
+//!
+//! A step takes the digits of its escapes from the bytes two further on, the last of which belong to the next step, so
+//! it looks at no byte twice. [`decode_steps`] says how the last steps of an input end with it.
 //!
 //! Every step over the vectors of a block is a loop or an always inlined function, never a closure given to `map` or
 //! `from_fn`: such a closure may stay out of line, compiled without the vector's feature, and each intrinsic in it is
@@ -22,16 +26,19 @@ use crate::scan::{
     Filled,
     Finish,
     NoRoom,
-    copy_into,
+    Room,
     finish::{InPlace, Slice},
     mode::Mode,
     scalar,
     simd::{
-        load::{slid, two_eights, two_fours, vectors},
-        vector::{DecodeLanes, Expand, ONES, Vector, Words},
+        load::{two_eights, two_fours, vectors},
+        tables::kept_of,
+        vector::{Compact, DecodeLanes, Expand, Vector, Words},
+        wide::{STEP, Wide, low_half},
     },
+    written as written_bytes,
 };
-use core::marker::PhantomData;
+use core::{marker::PhantomData, mem::MaybeUninit};
 
 /// A [`Finish`] that says how the vectors store what it takes.
 pub(crate) trait Stored: Finish {
@@ -55,34 +62,6 @@ impl<'a, R: Decoded<'a>> Stored for Whole<'a, R> {
     const IN_SLICE: bool = false;
 }
 
-/// A table of vectors at the alignment of one, which lets SSE code shuffle by an entry in memory.
-#[repr(align(16))]
-struct Aligned<T>(T);
-
-/// For every set of kept lanes among eight, as a mask, the indices of the kept lanes in order, and `0x80`, which picks
-/// zero, after them.
-const COMPRESSIONS: &Aligned<[[u8; 16]; 256]> = &Aligned({
-    let mut table = [[0x80; 16]; 256];
-    let mut rest = table.as_mut_slice();
-    let mut mask = 0u32;
-    while let [entry, tail @ ..] = rest {
-        let mut slots = entry.as_mut_slice();
-        let mut lane = 0u8;
-        while lane < 8 {
-            if mask >> lane & 1 != 0
-                && let [slot, after @ ..] = slots
-            {
-                *slot = lane;
-                slots = after;
-            }
-            lane += 1;
-        }
-        mask += 1;
-        rest = tail;
-    }
-    table
-});
-
 /// Indices that move the lanes of a vector up: the sixteen from `16 - k` on pick zero into lanes 0 to `k - 1` and lanes
 /// 0 to `15 - k` after them.
 const RISE: &[u8; 32] = &{
@@ -100,8 +79,8 @@ const RISE: &[u8; 32] = &{
 /// The lanes of `v` that decoding in mode `M` stops at: those that hold a `%`, and a `+` where it becomes a space.
 #[inline(always)]
 fn stop_lanes<V: Vector, M: Mode>(v: V) -> V {
-    let percent = v.eq(v.splat(b'%'));
-    if M::PLUS { percent.or(v.eq(v.splat(b'+'))) } else { percent }
+    let percent = v.eq(v.splat(b'%')).opaque();
+    if M::PLUS { percent.or(v.eq(v.splat(b'+')).opaque()) } else { percent }
 }
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, from one or two vectors of
@@ -143,8 +122,12 @@ pub(crate) fn decode_small<V: DecodeLanes, M: Mode, F: Stored, const N: usize>(t
 
 /// Decodes the input of `finish`, 64 bytes or more, in which nothing changes before `first`, in mode `M`.
 #[inline(always)]
-pub(crate) fn decode_long<V: DecodeLanes, M: Mode, F: Stored>(token: V, finish: F, first: usize) -> F::Answer {
-    finish.in_place(first, Blocks::<V, M, F>(token, PhantomData))
+pub(crate) fn decode_long<V: Wide, M: Mode, F: Stored>(token: V, finish: F, first: usize) -> F::Answer {
+    #[expect(unsafe_code, reason = "a vector takes the length that the decoder gives")]
+    // SAFETY: the decoder gives the length of the output that it has written from the start of the room on.
+    unsafe {
+        finish.in_place(first, Steps::<V, M, F>(token, PhantomData))
+    }
 }
 
 /// Decodes fewer than four bytes, which fill no vector, out of line, so that the loop costs the kernel no register.
@@ -154,31 +137,312 @@ fn decode_fewest<M: Mode, F: Stored>(finish: F) -> F::Answer {
     scalar::decode_small::<M, F>(finish)
 }
 
-/// The decoder of blocks of 64 bytes with the vectors of the token, for an output that `F` takes.
-struct Blocks<V, M, F>(V, PhantomData<(M, F)>);
+/// The decoder of long input with the vectors of the token, for an output that `F` takes.
+struct Steps<V, M, F>(V, PhantomData<(M, F)>);
 
-impl<V: DecodeLanes, M: Mode, F: Stored> InPlace for Blocks<V, M, F> {
+impl<V: Wide, M: Mode, F: Stored> InPlace for Steps<V, M, F> {
     #[inline(always)]
-    fn decode(self, src: &[u8], out: &mut [u8]) -> Filled {
-        let Blocks(token, _) = self;
-        if V::LANES == 32 {
-            decode_blocks::<V, M, F, 2>(token, src, out)
+    fn decode(self, src: &[u8], room: &mut Room<'_>) -> Filled {
+        let Steps(token, _) = self;
+        decode_steps::<V, M>(token, src, room, F::IN_SLICE)
+    }
+}
+
+/// The position of the first `%` of `src` that starts no escape, for input in which a decoder has met one.
+///
+/// A decoder of long input asks once, at the end, whether it has met a fault, and what it has written until then is
+/// dropped, so the position is looked for here, in input that is read a second time.
+#[cold]
+#[inline(never)]
+fn first_fault(src: &[u8]) -> usize {
+    scalar::validate(src).err().unwrap_or(src.len())
+}
+
+/// How many steps in a row that are full of escapes make a run of them worth trying.
+const RUN: u32 = 2;
+
+/// Where a decoder stands between two steps.
+#[derive(Clone, Copy)]
+struct Place<V: Wide> {
+    /// How many bytes of the input are decoded.
+    at: usize,
+    /// The length of the output.
+    written: usize,
+    /// The digits of the bytes one before those that give the step's second digits, of which only the last is needed.
+    before: V,
+    /// The lanes of the next step that hold digits of an escape in this one.
+    carry: u64,
+    /// Whether a strict mode has met a `%` that starts no escape.
+    faults: V::Faults,
+}
+
+/// Decodes the step `bytes`, whose lanes hold a `%` where `percents` says, with the mask `found`, to `out`, all but the
+/// first `shared` of its lanes, and moves `place` past it. `ahead` are the bytes two further on.
+///
+/// Every byte is classified as a digit once, in the vector that lies two bytes further on than the step: that gives the
+/// second digit of every escape in the lane of its `%`, and moved up by one lane, with the last of the step before, the
+/// first. The lanes of the digits are then dropped by one shuffle.
+///
+/// # Safety
+///
+/// The 32 bytes from `out` on are writable.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+#[inline(always)]
+unsafe fn decode_step<V: Wide, M: Mode>(place: &mut Place<V>, bytes: V, percents: V, found: u32, ahead: V, shared: usize, out: *mut u8) -> usize {
+    let second = ahead.digit(M::CHECKS);
+    let first = second.before(place.before);
+    place.before = second;
+    let (escapes, starts) = if M::AS_VALID {
+        (percents, found)
+    } else {
+        let escapes = percents.escapes(first, second);
+        (escapes, escapes.mask())
+    };
+    if M::STRICT {
+        place.faults = percents.faults(found, first, second, place.faults);
+    }
+    let decoded = V::select(escapes, V::octet(first, second), literals::<V, M>(bytes));
+    let dropped = u64::from(starts) << 1 | u64::from(starts) << 2 | place.carry << shared | ((1 << shared) - 1);
+    place.carry = dropped >> STEP;
+    // SAFETY: the caller has 32 writable bytes from `out` on.
+    unsafe { decoded.compact(low_half(dropped), out) }
+}
+
+/// Decodes `src`, 64 bytes or more, in mode `M` into `room`, a step of 32 bytes at a time.
+///
+/// While enough bytes follow a step, and 32 of the room are left, its output goes there directly, and otherwise through
+/// a buffer. After two steps in a row without a `%` the kernel copies until it meets one. The last step is the last for
+/// which two bytes follow, without the lanes that the one before has decoded, and those two bytes start no escape.
+/// Where escapes follow one another for two steps, or from the start, they are taken three bytes at a time.
+///
+/// `in_slice` says that the room is a caller's slice, of which no byte past the output may change.
+#[inline(always)]
+fn decode_steps<V: Wide, M: Mode>(token: V, src: &[u8], room: &mut Room<'_>, in_slice: bool) -> Filled {
+    let Some(last) = src.len().checked_sub(STEP + 2) else {
+        return Err(NoRoom);
+    };
+    let start = src.as_ptr();
+    let percent = token.splat(b'%');
+    let mut place = decode_directly::<V, M>(token, src, room, in_slice);
+    while place.at < last + STEP {
+        let from = place.at.min(last);
+        let shared = place.at - from;
+        if shared > 0 {
+            place.before = first_digit::<V, M>(token, src.get(from..).unwrap_or_default());
+        }
+        #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+        // SAFETY: two bytes of `src` at least lie behind the 32 from here, since `from` is not past the last place for
+        // them.
+        let bytes = unsafe { token.load_at(start.add(from)) };
+        #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+        // SAFETY: as above.
+        let ahead = unsafe { token.load_at(start.add(from + 2)) };
+        let percents = bytes.eq(percent).opaque();
+        let written = place.written;
+        let found = percents.mask();
+        if !in_slice && room.len() - written >= STEP {
+            let out = room.start();
+            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+            // SAFETY: 32 bytes of the room are left.
+            let len = unsafe { decode_step::<V, M>(&mut place, bytes, percents, found, ahead, shared, out.add(written)) };
+            place.written += len;
         } else {
-            decode_blocks::<V, M, F, 4>(token, src, out)
+            let mut buffer = [MaybeUninit::uninit(); STEP];
+            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+            // SAFETY: the buffer has 32 bytes.
+            let len = unsafe { decode_step::<V, M>(&mut place, bytes, percents, found, ahead, shared, buffer.as_mut_ptr().cast()) };
+            #[expect(unsafe_code, reason = "the kernel says how many bytes it wrote")]
+            // SAFETY: the kernel wrote the first `len` bytes of the buffer.
+            let output = unsafe { written_bytes(&buffer, len) };
+            place.written = room.copy(written, output).ok_or(NoRoom)?;
+        }
+        place.at = from + STEP;
+    }
+    let mut faulty = M::STRICT && token.any_fault(place.faults);
+    for (n, &byte) in src.get(place.at..).unwrap_or_default().iter().enumerate() {
+        if place.carry >> n & 1 != 0 {
+            continue;
+        }
+        faulty |= M::STRICT && byte == b'%';
+        let byte = if M::PLUS && byte == b'+' { b' ' } else { byte };
+        place.written = room.copy(place.written, &[byte]).ok_or(NoRoom)?;
+    }
+    if faulty { Ok(Err(first_fault(src))) } else { Ok(Ok(place.written)) }
+}
+
+/// The steps of [`decode_steps`] whose output goes to `room` directly, and where they end.
+#[inline(always)]
+fn decode_directly<V: Wide, M: Mode>(token: V, src: &[u8], room: &mut Room<'_>, in_slice: bool) -> Place<V> {
+    let mut place = Place {
+        at: 0,
+        written: 0,
+        before: first_digit::<V, M>(token, src),
+        carry: 0,
+        faults: token.no_faults(),
+    };
+    // A step reads two bytes past its own, and stores up to eight bytes past its output. In a slice those must be
+    // output yet to come, of which 24 more bytes of input give eight at least.
+    let behind = if in_slice { 24 } else { 2 };
+    let (Some(last), Some(last_room)) = (src.len().checked_sub(STEP + behind), room.len().checked_sub(STEP)) else {
+        return place;
+    };
+    let percent = token.splat(b'%');
+    let start = src.as_ptr();
+    // Every store goes through this pointer, which a use of `room` itself would end.
+    let (left, out) = (room.len(), room.start());
+    // The `%` of the step before; no run starts with the first step.
+    let mut previous = u32::MAX;
+    // How many steps in a row had as many escapes as fit one, and for how many a run is tried. Input that starts with
+    // three in a row starts a run. A short run costs more than it saves, so after one the next is tried later.
+    let mut crowded = if starts_crowded(src) { RUN } else { 0 };
+    let mut enough = RUN;
+    loop {
+        if V::ALONE && crowded >= enough {
+            // A run starts with a `%`, behind the digits of the escape that the last step has cut.
+            place.at += place.carry.count_ones() as usize;
+            let rest = src.get(place.at..).unwrap_or_default();
+            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+            // SAFETY: the rest of the room is writable.
+            let decoded = unsafe { decode_run::<V, M>(token, rest, out.add(place.written), left - place.written) };
+            place.at += 3 * decoded;
+            place.written += decoded;
+            place.before = first_digit::<V, M>(token, src.get(place.at..).unwrap_or_default());
+            place.carry = 0;
+            previous = u32::MAX;
+            crowded = 0;
+            enough = if decoded < 64 { enough.saturating_mul(4) } else { RUN };
+        }
+        // The steps in a loop of their own, which keeps what the runs need out of its registers.
+        let plain = loop {
+            if place.at > last || place.written > last_room {
+                break false;
+            }
+            #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+            // SAFETY: two bytes of `src` at least lie behind the 32 from here, since `at` is not past the last place
+            // for them.
+            let bytes = unsafe { token.load_at(start.add(place.at)) };
+            let percents = bytes.eq(percent).opaque();
+            let found = percents.mask();
+            if found | previous == 0 {
+                break true;
+            }
+            previous = found;
+            #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+            // SAFETY: as above.
+            let ahead = unsafe { token.load_at(start.add(place.at + 2)) };
+            let written = place.written;
+            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+            // SAFETY: 32 bytes of the room are left, since `written` is not past the last place for them.
+            let len = unsafe { decode_step::<V, M>(&mut place, bytes, percents, found, ahead, 0, out.add(written)) };
+            place.written += len;
+            place.at += STEP;
+            if V::ALONE {
+                // Where there is nothing but escapes, ten or eleven of them start in a step.
+                crowded = if len <= 11 { crowded + 1 } else { 0 };
+                if crowded >= enough {
+                    break false;
+                }
+            }
+        };
+        if plain {
+            // Without the two bytes that no step takes.
+            let rest = src.get(place.at..src.len() - 2).unwrap_or_default();
+            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+            // SAFETY: the rest of the room is writable, 32 bytes at least.
+            let copied = unsafe { copy_run::<V, M>(token, rest, percent, out.add(place.written), left - place.written) };
+            place.at += copied;
+            place.written += copied;
+            place.before = first_digit::<V, M>(token, src.get(place.at..).unwrap_or_default());
+            previous = u32::MAX;
+        } else if crowded < enough || !V::ALONE {
+            return place;
         }
     }
 }
 
-/// The escapes of the block before, whose digits may reach into this one, as their mask there.
-#[derive(Clone, Copy)]
-struct Carry(u64);
+/// Whether the first three escapes of `src` follow one another. Their digits are not looked at.
+#[inline(always)]
+fn starts_crowded(src: &[u8]) -> bool {
+    const PERCENTS: u64 = u64::from_le_bytes([b'%', 0, 0, b'%', 0, 0, b'%', 0]);
+    const PLACES: u64 = u64::from_le_bytes([0xFF, 0, 0, 0xFF, 0, 0, 0xFF, 0]);
+    src.first_chunk::<8>().is_some_and(|word| u64::from_le_bytes(*word) & PLACES == PERCENTS)
+}
 
-impl Carry {
-    /// The lanes of this block that hold digits of an escape in the one before.
-    #[inline(always)]
-    const fn lanes(self) -> u64 {
-        self.0 >> 63 | self.0 >> 62
+/// Decodes the escapes at the start of `rest` that follow one another to `out`, eight or sixteen at a time, and returns
+/// how many. It leaves a `%` that starts none to its caller.
+///
+/// # Safety
+///
+/// `left` bytes from `out` on are writable.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+#[inline(always)]
+unsafe fn decode_run<V: Wide, M: Mode>(token: V, rest: &[u8], out: *mut u8, left: usize) -> usize {
+    let most = (rest.len() / 3).min(left);
+    let from = rest.as_ptr();
+    let mut done = 0;
+    for octets in [16, 8] {
+        while most - done >= octets {
+            // SAFETY: `rest` has three bytes for each of the `most` escapes, of which these are left, and one byte for
+            // each is writable.
+            let alone = unsafe { token.decode_alone(from.add(3 * done), octets, M::CHECKS, out.add(done)) };
+            if !alone {
+                break;
+            }
+            done += octets;
+        }
     }
+    done
+}
+
+/// The digit of the second byte of `rest` in every lane.
+#[inline(always)]
+fn first_digit<V: Wide, M: Mode>(token: V, rest: &[u8]) -> V {
+    token.splat(rest.get(1).copied().unwrap_or_default()).digit(M::CHECKS)
+}
+
+/// `bytes` with a space for every `+` where the mode says so.
+#[inline(always)]
+fn literals<V: Wide, M: Mode>(bytes: V) -> V {
+    if M::PLUS {
+        bytes.xor(bytes.eq(bytes.splat(b'+')).and(bytes.splat(b'+' ^ b' ')))
+    } else {
+        bytes
+    }
+}
+
+/// Writes the first step of `rest`, which has no `%`, to `out`, and the blocks of 64 bytes after it that have none, as
+/// far as `left` bytes last, and returns how many bytes that is.
+///
+/// # Safety
+///
+/// `left` bytes from `out` on are writable, 32 at least.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+#[inline(always)]
+unsafe fn copy_run<V: Wide, M: Mode>(token: V, rest: &[u8], percent: V, out: *mut u8, left: usize) -> usize {
+    let Some((step, rest)) = rest.split_first_chunk::<STEP>() else {
+        return 0;
+    };
+    // SAFETY: 32 bytes are writable.
+    unsafe {
+        literals::<V, M>(token.load(step)).store(out);
+    }
+    let mut copied = STEP;
+    for [first, second] in rest.as_chunks::<STEP>().0.as_chunks::<2>().0 {
+        let (first, second) = (token.load(first), token.load(second));
+        if copied + 2 * STEP > left || first.eq(percent).or(second.eq(percent)).any() {
+            break;
+        }
+        // SAFETY: 64 bytes more than those copied are writable.
+        unsafe {
+            literals::<V, M>(first).store(out.add(copied));
+        }
+        // SAFETY: as above, the second half of the 64 bytes.
+        unsafe {
+            literals::<V, M>(second).store(out.add(copied + STEP));
+        }
+        copied += 2 * STEP;
+    }
+    copied
 }
 
 /// A block of the input: its bytes, and for every lane the value it has as a hex digit and whether it is one.
@@ -262,66 +526,65 @@ impl<V: DecodeLanes, const W: usize> Block<V, W> {
         V::select(escapes, octets, literals)
     }
 
-    /// Writes the lanes that `kept` marks to `out` in order, decoded, and returns how many: the two halves of a single
-    /// vector of sixteen lanes as one store when `joined` says so.
+    /// Writes the lanes that `dropped` does not mark to `out` in order, decoded, and returns how many: the two halves
+    /// of a single vector of sixteen lanes as one store when `joined` says so.
     #[inline(always)]
-    fn compact<M: Mode>(&self, token: V, escapes: &[V; W], mut kept: u64, joined: bool, out: &mut [u8]) -> usize {
-        let narrow = token.narrow();
+    fn compact<M: Mode, const ROOM: usize>(&self, token: V, escapes: &[V; W], mut dropped: u64, joined: bool, out: &mut [u8; ROOM]) -> usize {
+        // No caller has less, which a decoder of sixteen lanes compiled for the numbers of vectors of 32 would.
+        if ROOM < W * V::LANES {
+            return 0;
+        }
         if W * V::LANES == 16
             && joined
             && let Some(out) = out.first_chunk_mut::<16>()
         {
             let lanes = self.decoded::<M>(token, escapes, 0).sixteen(0);
-            let [front, back, ..] = kept.to_le_bytes();
-            let ((front, count), (back, more)) = (half(lanes, narrow, front), half(lanes.upper(), narrow, back));
-            let back = match RISE.get(16 - count.min(16)..).and_then(<[u8]>::first_chunk::<16>) {
-                Some(rise) => back.pick(narrow.load(rise)),
-                None => back,
-            };
-            front.or(back).store(out);
-            return count + more;
+            let [first, last, ..] = dropped.to_le_bytes();
+            return joined_halves(lanes, [first, last], out);
         }
+        let start = out.as_mut_ptr();
         let mut len = 0;
         for k in 0..W {
             let wide = self.decoded::<M>(token, escapes, k);
             for sixteen in 0..V::LANES / 16 {
-                let lanes = wide.sixteen(sixteen);
-                for lanes in [lanes, lanes.upper()] {
-                    let [mask, ..] = kept.to_le_bytes();
-                    kept >>= 8;
-                    let (lanes, count) = half(lanes, narrow, mask);
-                    if let Some(slot) = out.get_mut(len..).and_then(<[u8]>::first_chunk_mut::<8>) {
-                        lanes.store_low(slot);
-                    }
-                    len += count;
-                }
+                let [first, last, ..] = dropped.to_le_bytes();
+                dropped >>= 16;
+                #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+                // SAFETY: `out` has sixteen bytes for each of the vectors, and those before this one gave sixteen at
+                // most.
+                let more = unsafe { wide.sixteen(sixteen).compact([first, last], start.add(len)) };
+                len += more;
             }
         }
         len
     }
 }
 
-/// The first eight lanes of `lanes` that `mask` keeps, in order from lane 0 with zeros after them, and how many.
+/// Writes the lanes that `dropped`, the masks of the two halves, does not mark to `out` in order and zeros after them,
+/// in one store, and returns how many there are.
 #[inline(always)]
-fn half<V: Expand>(lanes: V, token: V, mask: u8) -> (V, usize) {
-    #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
-    let (order, count) = (&COMPRESSIONS.0[usize::from(mask)], ONES[usize::from(mask)]);
-    (lanes.pick(token.load(order)), usize::from(count))
+fn joined_halves<V: Expand + Compact>(lanes: V, dropped: [u8; 2], out: &mut [u8; 16]) -> usize {
+    let (lanes, [count, more]) = (lanes.pick(lanes.compaction(dropped)), dropped.map(kept_of));
+    let front = lanes.halves(lanes.splat(0)).0;
+    match RISE.get(16 - count.min(16)..).and_then(<[u8]>::first_chunk::<16>) {
+        Some(rise) => front.or(lanes.halves(lanes.splat(0)).1.pick(lanes.load(rise))).store(out),
+        None => front.store(out),
+    }
+    count + more
 }
 
 /// The first fault of a block in a strict mode, whose `%` lanes are `found` and of which `no_digits` hold no digit: the
-/// position of the `%` from the start of the block, below zero when it lies in the block before.
+/// position of the `%`.
 #[inline(always)]
-const fn fault(found: u64, carry: Carry, no_digits: u64) -> Option<isize> {
-    let second = found << 2 | carry.0 >> 62;
-    let faults = (found << 1 | found << 2 | carry.lanes()) & no_digits;
+const fn fault(found: u64, no_digits: u64) -> Option<usize> {
+    let second = found << 2;
+    let faults = (found << 1 | second) & no_digits;
     if faults == 0 {
         return None;
     }
     // The byte belongs to the `%` two bytes back when there is one, and else to the one before it.
-    let at = faults.trailing_zeros().cast_signed();
-    let back = if second >> at & 1 == 0 { 1 } else { 2 };
-    Some((at - back) as isize)
+    let at = faults.trailing_zeros() as usize;
+    Some(at - if second >> at & 1 == 0 { 1 } else { 2 })
 }
 
 /// The lanes of `vectors` that decoding in mode `M` stops at, as one mask.
@@ -368,106 +631,13 @@ fn decode_vectors<V: DecodeLanes, M: Mode, F: Stored, const N: usize, const W: u
         return Ok(finish.unchanged());
     }
     if M::STRICT
-        && let Some(at) = fault(found, Carry(0), block.no_digits)
+        && let Some(at) = fault(found, block.no_digits)
     {
-        return Ok(finish.fault(at.unsigned_abs()));
+        return Ok(finish.fault(at));
     }
     let mut out = [0u8; ROOM];
-    let len = block.compact::<M>(token, &escapes, !(found << 1 | found << 2), F::IN_SLICE, &mut out);
+    let len = block.compact::<M, ROOM>(token, &escapes, found << 1 | found << 2, F::IN_SLICE, &mut out);
     // Every lane past the input is kept, unless the input breaks the precondition of the mode that checks nothing: the
     // length then wraps past `out`, where a subtraction would panic in a debug build.
     Ok(finish.output(&out, len.wrapping_sub(padding)))
 }
-
-/// The sixteen bytes of `rest` from `at` on, with zeros past its end, where `ends` holds its last sixteen bytes.
-#[inline(always)]
-fn sixteen<V: Expand>(token: V, rest: &[u8], ends: V, at: usize) -> V {
-    match rest.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-        Some(chunk) => token.load(chunk),
-        None if at < rest.len() => slid(token, ends, at + 16 - rest.len()),
-        None => token.splat(0),
-    }
-}
-
-/// Decodes `src`, 64 bytes or more, in mode `M` into `out`, a block of `W` vectors at a time.
-///
-/// The last block holds the bytes after the last whole one, from loads that overlap those before. A block whose stores
-/// may not fit, or may reach past the output in a slice, goes through a buffer.
-#[inline(always)]
-fn decode_blocks<V: DecodeLanes, M: Mode, F: Stored, const W: usize>(token: V, src: &[u8], out: &mut [u8]) -> Filled {
-    let narrow = token.narrow();
-    let ends = src.last_chunk::<16>().map_or([0; 16], |last| *last);
-    let ends = narrow.load(&ends);
-    let mut buffer = [0u8; 64];
-    let mut written = 0;
-    let mut start = 0;
-    let mut carry = Carry(0);
-    while let Some(rest) = src.get(start..) {
-        let filled = rest.len().min(64);
-        let mut bytes = [token; W];
-        if let Some(whole) = rest.first_chunk::<64>() {
-            let (chunks, _) = V::split(whole);
-            for (lanes, chunk) in bytes.iter_mut().zip(chunks) {
-                *lanes = token.load(chunk);
-            }
-        } else {
-            let mut sixteens = [narrow; 4];
-            for (k, lanes) in sixteens.iter_mut().enumerate() {
-                *lanes = sixteen(narrow, rest, ends, 16 * k);
-            }
-            bytes = widen::<V, 4, W>(token, sixteens);
-        }
-        let stops = stops::<V, M, W>(bytes);
-        // The stores of a block reach at most eight bytes past its output. In a slice those must be output yet to come,
-        // of which 24 more bytes of input give eight at least, two of them the end of an escape in this block.
-        let direct = filled == 64 && out.len() - written >= 64 && (!F::IN_SLICE || rest.len() >= 64 + 24);
-        let room = match out.get_mut(written..).and_then(<[u8]>::first_chunk_mut::<64>) {
-            Some(room) if direct => room,
-            Some(_) | None => &mut buffer,
-        };
-        let len = if stops | carry.lanes() == 0 {
-            // A block that stays as it is.
-            let (slots, _) = room.as_chunks_mut::<16>();
-            for (k, slot) in slots.iter_mut().enumerate() {
-                let sixteens = V::LANES / 16;
-                if let Some(lanes) = bytes.get(k / sixteens) {
-                    lanes.sixteen(k % sixteens).store(slot);
-                }
-            }
-            carry = Carry(0);
-            filled
-        } else {
-            let after = sixteen(narrow, rest, ends, 64);
-            let block = Block::new::<M>(bytes, token.join([after, narrow.splat(0)]));
-            let escapes = block.escapes::<M>(token);
-            let found = if M::AS_VALID { stops } else { V::masks(escapes) };
-            if M::STRICT
-                && let Some(at) = fault(found, carry, block.no_digits)
-            {
-                return Ok(Err(start.wrapping_add_signed(at)));
-            }
-            let kept = !(found << 1 | found << 2 | carry.lanes());
-            carry = Carry(found);
-            block.compact::<M>(token, &escapes, kept, false, room).saturating_sub(64 - filled)
-        };
-        if !direct {
-            if out.len() - written < len {
-                no_room();
-                return Err(NoRoom);
-            }
-            copy_into(out, written, buffer.get(..len).unwrap_or_default());
-        }
-        written += len;
-        start += 64;
-    }
-    Ok(Ok(written))
-}
-
-/// Marks the branch it stands in as one hardly ever taken, as `core::hint::cold_path` does from Rust 1.95 on.
-///
-/// The only such mark of the kernels: here it moves the branch out of the loop, and `Pct::new` and `decode` of 280 bytes
-/// and more take 0.95 to 0.98 times their time on an i5-8250U, whatever order the linker puts the functions in. On every
-/// other branch that is rarely taken a mark gained as often as it lost (the measurements of 2026-12-22).
-#[cold]
-#[inline(always)]
-const fn no_room() {}

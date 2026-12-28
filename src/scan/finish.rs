@@ -1,7 +1,7 @@
 //! What becomes of the output of a decoding: a caller's slice here, or the whole answer of `whole`, which needs an
 //! allocator. Both stand behind one interface, so that a decoder exists once for both.
 
-use crate::scan::{NoRoom, SMALL, SliceSink, copy_into};
+use crate::scan::{NoRoom, Room, SMALL, SliceSink};
 
 /// What a decoder that writes into a slice gives: the length of the output, or in a strict mode the position of the
 /// first `%` that starts no escape, or [`NoRoom`].
@@ -12,14 +12,14 @@ pub(crate) type Filled = Result<Result<usize, usize>, NoRoom>;
 /// A trait rather than a closure for the latter: its method is always inlined, where a closure may stay out of line,
 /// compiled without the vector feature of the function around it, and every intrinsic in it is then a call.
 pub(crate) trait InPlace {
-    /// Decodes `src`, [`SMALL`] bytes or more, into `out`.
-    fn decode(self, src: &[u8], out: &mut [u8]) -> Filled;
+    /// Decodes `src`, [`SMALL`] bytes or more, into `room`, whose bytes before the length it gives it has all written.
+    fn decode(self, src: &[u8], room: &mut Room<'_>) -> Filled;
 }
 
-impl<D: FnOnce(&[u8], &mut [u8]) -> Filled> InPlace for D {
+impl<D: FnOnce(&[u8], &mut Room<'_>) -> Filled> InPlace for D {
     #[inline]
-    fn decode(self, src: &[u8], out: &mut [u8]) -> Filled {
-        self(src, out)
+    fn decode(self, src: &[u8], room: &mut Room<'_>) -> Filled {
+        self(src, room)
     }
 }
 
@@ -38,7 +38,12 @@ pub(crate) trait Finish: Sized {
     fn output<const ROOM: usize>(self, out: &[u8; ROOM], len: usize) -> Self::Answer;
     /// The answer for input of [`SMALL`] bytes or more in which nothing changes before `first`: what comes before stays
     /// as it is, and `decoder` decodes the rest, which it gets with at least [`SMALL`] bytes.
-    fn in_place<D: InPlace>(self, first: usize, decoder: D) -> Self::Answer;
+    ///
+    /// # Safety
+    ///
+    /// The length that `decoder` gives is that of bytes at the start of the room which it has all written.
+    #[expect(unsafe_code, reason = "a vector takes the length that the decoder gives")]
+    unsafe fn in_place<D: InPlace>(self, first: usize, decoder: D) -> Self::Answer;
 }
 
 /// `src` before `first`, a position with no change before it, and the rest from there, at least [`SMALL`] bytes of an
@@ -48,28 +53,25 @@ pub(crate) fn split_first(src: &[u8], first: usize) -> (&[u8], &[u8]) {
     src.split_at_checked(first.min(src.len().saturating_sub(SMALL))).unwrap_or((&[], src))
 }
 
-/// The start of a caller's slice.
+/// The start of a caller's slice, or of other room.
 pub(crate) struct Slice<'a, 'o> {
     /// The input.
     src: &'a [u8],
     /// Where the output goes.
-    out: &'o mut [u8],
+    out: Room<'o>,
 }
 
 impl<'a, 'o> Slice<'a, 'o> {
     /// The output of `src` at the start of `out`.
     #[inline]
-    pub(crate) const fn new(src: &'a [u8], out: &'o mut [u8]) -> Slice<'a, 'o> {
+    pub(crate) const fn new(src: &'a [u8], out: Room<'o>) -> Slice<'a, 'o> {
         Slice { src, out }
     }
 
     /// `output`, or [`NoRoom`] when it is longer than the slice.
     #[inline]
-    fn filled(self, output: &[u8]) -> Filled {
-        if output.len() > self.out.len() {
-            return Err(NoRoom);
-        }
-        Ok(Ok(copy_into(self.out, 0, output)))
+    fn filled(mut self, output: &[u8]) -> Filled {
+        self.out.copy(0, output).map(Ok).ok_or(NoRoom)
     }
 }
 
@@ -98,12 +100,13 @@ impl Finish for Slice<'_, '_> {
         self.filled(out.get(..len).unwrap_or(out))
     }
 
+    #[expect(unsafe_code, reason = "a vector takes the length that the decoder gives")]
     #[inline(always)]
-    fn in_place<D: InPlace>(self, first: usize, decoder: D) -> Filled {
+    unsafe fn in_place<D: InPlace>(self, first: usize, decoder: D) -> Filled {
         let (head, rest) = split_first(self.src, first);
-        let mut sink = SliceSink::new(self.out);
+        let mut sink = SliceSink::over(self.out);
         sink.put(head)?;
-        Ok(match decoder.decode(rest, sink.room())? {
+        Ok(match decoder.decode(rest, &mut sink.room())? {
             Ok(len) => Ok(head.len() + len),
             Err(at) => Err(head.len() + at),
         })

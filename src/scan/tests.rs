@@ -1,6 +1,8 @@
 //! Every backend this CPU runs against the scalar reference, for every length up to three 64-byte blocks and an
 //! interesting byte at every position.
 
+#[cfg(feature = "alloc")]
+use crate::scan::{capacity_for, encode_onto, longest_output};
 use crate::{
     HexCase,
     hex,
@@ -8,16 +10,21 @@ use crate::{
     scan::{
         Escapes,
         HighBytes,
+        Room,
         SMALL,
         ScanClass,
         backends::{count_stop_shorts, count_stops, decodes, encode_all, encode_shorts, encodes, find_stop_shorts, find_stops, scalar_decoded, validates},
+        encode_whole,
         mode::Valid,
+        room::SLACK,
         room_for,
         scalar,
     },
 };
 use core::ops::Range;
 use std::{string::String, vec::Vec};
+
+mod rooms;
 
 /// Lengths to test: every one up to three blocks under Miri's budget, and past it otherwise.
 fn lengths() -> Range<usize> {
@@ -249,9 +256,113 @@ fn counts_of_stops_agree_with_the_scalar_count() {
     }
 }
 
+/// Numbers below a bound, always the same, for texts that no pattern of lengths and positions covers.
+struct Numbers(u64);
+
+impl Numbers {
+    /// The next number, below `bound`, which is at most 1024.
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 20 & 1023).unwrap() % bound
+    }
+
+    /// A text of `len` bytes in stretches of up to 200 that need an escape for none to all of their bytes.
+    fn text(&mut self, len: usize) -> Vec<u8> {
+        let mut text = Vec::new();
+        while text.len() < len {
+            let density = [0, 1, 4, 12, 40, 100][self.below(6)];
+            for _ in 0..=self.below(200) {
+                let pool: &[u8] = if self.below(100) < density {
+                    b" +%/\xC3\xA9\x00\x7F\xFF"
+                } else {
+                    b"abcXYZ019-._~"
+                };
+                text.push(pool[self.below(pool.len())]);
+            }
+        }
+        text.truncate(len);
+        text
+    }
+}
+
+#[test]
+fn texts_of_changing_density_escape_like_a_byte_at_a_time() {
+    let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+    for round in 0..if cfg!(miri) { 3 } else { 3000 } {
+        let len = 32 + numbers.below(if cfg!(miri) { 150 } else { 1000 });
+        let src = numbers.text(len);
+        let class = test_classes()[round % 5];
+        let escapes = Escapes::new(class, if round % 2 == 0 { HexCase::Upper } else { HexCase::Lower }, round % 3 == 0);
+        let expected = escaped(&src, &escapes);
+        assert_eq!(escapes.output_len(&src), expected.len(), "{escapes:?} {src:?}");
+        // The least room that any step takes, some more, and room for the whole output and what the stores reach past
+        // it.
+        for room in [104, 105 + numbers.below(400), expected.len() + SLACK] {
+            for (name, encode) in encodes() {
+                assert_eq!(encode_all(encode, &src, &escapes, room.max(104)), expected, "{name} {room} {escapes:?} {src:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_outputs_fill_a_slice_of_their_length_and_no_shorter_one() {
+    let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+    for round in 0..if cfg!(miri) { 3 } else { 3000 } {
+        // Every other text is one that the short kernels take.
+        let len = numbers.below(if round % 2 == 0 { SMALL } else { 400 });
+        let src = numbers.text(len);
+        let class = test_classes()[round % 5];
+        let escapes = Escapes::new(class, HexCase::Upper, round % 3 == 0);
+        let expected = escaped(&src, &escapes);
+        let run = scalar::find_stop(&src, escapes.class());
+        for spare in [0, 1, 23, 200] {
+            // The bytes after the slice stay as they are.
+            let mut out = std::vec![0xA5; expected.len() + spare + 8];
+            let (slice, after) = out.split_at_mut(expected.len() + spare);
+            assert_eq!(
+                encode_whole(&src, run, &escapes, &mut Room::of(slice)),
+                Some(expected.len()),
+                "{escapes:?} {src:?}"
+            );
+            assert_eq!(slice.get(..expected.len()), Some(&expected[..]), "{escapes:?} {src:?}");
+            assert_eq!(after, [0xA5; 8]);
+        }
+        if let Some(short) = expected.len().checked_sub(1 + numbers.below(3)) {
+            let mut out = std::vec![0; short];
+            assert_eq!(encode_whole(&src, run, &escapes, &mut Room::of(&mut out)), None, "{escapes:?} {src:?}");
+        }
+        #[cfg(feature = "alloc")]
+        for capacity in [0, 6, 6 + expected.len(), 6 + 3 * len + SLACK] {
+            let mut out = Vec::with_capacity(capacity);
+            if capacity > 0 {
+                out.extend_from_slice(b"before");
+            }
+            let before = out.len();
+            encode_onto(&src, run, &escapes, &mut out);
+            assert_eq!(out.get(before..), Some(&expected[..]), "{capacity} {escapes:?} {src:?}");
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn no_length_starts_again_at_zero() {
+    // An input that a 32-bit address space holds and whose output it does not.
+    let longest = longest_output(usize::MAX / 2);
+    assert_eq!(longest, usize::MAX);
+    assert_eq!(capacity_for(0, longest), usize::MAX);
+    // Sums that pass the end by the copied bytes, or by the slack alone.
+    assert_eq!(capacity_for(100, usize::MAX - 50), usize::MAX);
+    assert_eq!(capacity_for(0, usize::MAX - SLACK + 1), usize::MAX);
+    assert_eq!(capacity_for(7, 30), 37 + SLACK);
+}
+
 #[test]
 fn escaping_kernels_agree_with_the_byte_at_a_time_output() {
-    let rooms: &[usize] = if cfg!(miri) { &[64] } else { &[64, 512] };
+    let rooms: &[usize] = if cfg!(miri) { &[104] } else { &[104, 512] };
     for class in test_classes() {
         for case in [HexCase::Upper, HexCase::Lower] {
             for plus in [false, true] {
@@ -318,13 +429,13 @@ fn escaping_kernels_spell_every_byte_in_every_lane() {
     for case in [HexCase::Upper, HexCase::Lower] {
         for plus in [false, true] {
             let escapes = Escapes::new(class, case, plus);
-            for len in [5, 15, 17, 47] {
+            for len in [32, 47, 79] {
                 for byte in (0..=255u8).step_by(if cfg!(miri) { 31 } else { 1 }) {
                     for at in 0..len {
                         let src = with_at(len, at, &[byte]);
                         let expected = escaped(&src, &escapes);
                         for (name, encode) in encodes() {
-                            assert_eq!(encode_all(encode, &src, &escapes, 64), expected, "{name} {byte:#x} at {at} of {len}");
+                            assert_eq!(encode_all(encode, &src, &escapes, 104), expected, "{name} {byte:#x} at {at} of {len}");
                         }
                     }
                 }
@@ -456,7 +567,7 @@ mod splitting {
 /// The one-pass modes, against the oracle, which needs `alloc`.
 #[cfg(feature = "alloc")]
 mod modes {
-    use super::{lengths, with_at};
+    use super::{Numbers, lengths, with_at};
     use crate::{
         HexCase,
         hex,
@@ -599,6 +710,54 @@ mod modes {
                     assert_eq!(out, expected, "valid {name} cut {cut}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_run_of_escapes_gives_way_to_other_text_and_comes_back() {
+        // Miri looks at the pointers of the loop for runs and of the loop around it, which write to the same room.
+        let taken = if cfg!(miri) { 1 } else { 3 };
+        for escapes in [21, 12, 30].into_iter().take(taken) {
+            let run = "%41".repeat(escapes);
+            let texts = ["some %43 text that is longer than one step of a kernel, %44", "plain text and %42 more", "x"];
+            for between in texts.into_iter().take(taken) {
+                for start in ["a", "", "ab%45"].into_iter().take(taken) {
+                    check_modes(format!("{start}{run}{between}{run}{between}").as_bytes(), "runs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_texts_of_changing_density_decode_in_every_mode() {
+        let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..if cfg!(miri) { 1 } else { 3000 } {
+            let mut bytes = Vec::new();
+            let len = 64 + numbers.below(if cfg!(miri) { 100 } else { 900 });
+            while bytes.len() < len {
+                let density = [0, 1, 4, 12, 40, 100][numbers.below(6)];
+                for _ in 0..=numbers.below(200) {
+                    if numbers.below(100) < density {
+                        let octet = u8::try_from(numbers.below(256)).unwrap();
+                        bytes.extend_from_slice(&hex::encode_byte(octet, HexCase::Upper));
+                    } else {
+                        bytes.push(b"abcXYZ019-._~+"[numbers.below(14)]);
+                    }
+                }
+            }
+            bytes.truncate(len);
+            check_modes(&bytes, "cut");
+            // Whole escapes again, for the strict decoding, and then one that is none.
+            while scalar::validate(&bytes).is_err() {
+                bytes.pop();
+            }
+            bytes.extend_from_slice(b"zzz");
+            check_modes(&bytes, "whole");
+            let at = numbers.below(bytes.len());
+            if let Some(byte) = bytes.get_mut(at) {
+                *byte = b'%';
+            }
+            check_modes(&bytes, "faulty");
         }
     }
 

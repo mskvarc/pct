@@ -119,14 +119,14 @@ pub fn scanners(data: &[u8]) {
     // Every byte the escaping class stops at takes three bytes, but a space written as `+` takes one.
     let stopped = scalar::count_stops(hay, escapes.class());
     #[expect(clippy::naive_bytecount, reason = "a check of the fuzz targets, which takes no dependency")]
-    let spaces = if escapes.spelling().plus {
+    let spaces = if escapes.short().1.plus {
         hay.iter().filter(|&&byte| byte == b' ').count()
     } else {
         0
     };
     assert_eq!(expected.len(), hay.len() + 2 * (stopped - spaces));
     for (name, encode) in encodes() {
-        for room in [64, 100, 512] {
+        for room in [104, 137, 512] {
             assert_eq!(encode_all(encode, hay, &escapes, room), expected, "{name} {room}");
         }
     }
@@ -182,6 +182,9 @@ pub fn strings(data: &[u8]) {
     let (bits, options, rest) = control(data);
     let lenient = oracle::decode_lenient(rest);
     assert_eq!(decode_lenient(rest).into_bytes(), lenient);
+    let mut onto = Vec::new();
+    decode_lenient(rest).decode_into(&mut onto);
+    assert_eq!(onto, lenient);
     // Strict decoding in one pass: the error of validation, or the lenient output, which it equals on valid input.
     match scalar::validate(rest) {
         Ok(()) => assert_eq!(decode(rest).ok().as_deref(), Some(&lenient[..])),
@@ -204,6 +207,16 @@ pub fn strings(data: &[u8]) {
     assert_eq!(output, oracle::encode(text, &encoder));
     assert_eq!(format!("{}", encoder.encode(text)), output);
     assert_eq!(encoder.encoded_len(text), output.len());
+    // In place: in a slice of the very length, in one a byte too short, and at the end of a string with little room.
+    let mut slice = vec![0; output.len()];
+    assert_eq!(encoder.encode_to_slice(text, &mut slice).ok(), Some(output.len()));
+    assert_eq!(slice, output.as_bytes());
+    if let Some((_, short)) = slice.split_first_mut() {
+        assert!(encoder.encode_to_slice(text, short).is_err());
+    }
+    let mut onto = String::from("before");
+    encoder.encode_into(text, &mut onto);
+    assert_eq!(onto.strip_prefix("before"), Some(output.as_str()));
     let octets = encoder.encode_bytes(rest).to_string();
     assert_eq!(octets, oracle::encode_bytes(rest, &encoder));
     assert_eq!(format!("{}", encoder.encode_bytes(rest)), octets);

@@ -10,66 +10,78 @@ use crate::scan::{
     AsciiBits,
     Escapes,
     HighBytes,
+    Room,
     ScanClass,
+    Slot,
     Spelling,
     mode::Mode,
     simd::{
         decoder::{self, Stored},
         encoder,
         stops,
+        tables::{EIGHTS, compaction_of, eight_len, kept_of},
         validator,
-        vector::{BIT, DecodeLanes, Expand, Lookup, Vector, Words},
+        vector::{BIT, Compact, DecodeLanes, Expand, Lookup, Vector, Words},
+        wide::Pair,
     },
 };
 #[cfg(feature = "alloc")]
 use crate::scan::{DecodeWhole, simd::split};
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, short_check, spelled_small},
     room_for,
 };
-#[cfg(feature = "alloc")]
-use alloc::string::String;
-#[cfg(any(test, pct_fuzzing))]
+#[cfg(any(feature = "alloc", test))]
 use alloc::vec::Vec;
-use core::arch::aarch64::{
-    uint8x16_t,
-    uint8x16x2_t,
-    vandq_u8,
-    vbslq_u8,
-    vceqq_u8,
-    vcltq_u8,
-    vcltzq_s8,
-    vcombine_u8,
-    vcreate_u8,
-    vdupq_n_u8,
-    veorq_u8,
-    vextq_u8,
-    vget_low_u8,
-    vgetq_lane_u16,
-    vgetq_lane_u32,
-    vgetq_lane_u64,
-    vld1q_u8,
-    vmaxvq_u8,
-    vminq_u8,
-    vminvq_u8,
-    vorrq_u8,
-    vpaddq_u8,
-    vqtbl1q_u8,
-    vqtbl2q_u8,
-    vreinterpretq_s8_u8,
-    vreinterpretq_u8_u64,
-    vreinterpretq_u16_u8,
-    vreinterpretq_u32_u8,
-    vreinterpretq_u64_u8,
-    vshrq_n_u8,
-    vsliq_n_u8,
-    vst1_u8,
-    vst1q_u8,
-    vsubq_u8,
-    vtstq_u8,
-    vzip1q_u64,
-    vzip2q_u64,
+use core::arch::{
+    aarch64::{
+        uint8x8x3_t,
+        uint8x16_t,
+        uint8x16x2_t,
+        uint8x16x3_t,
+        uint8x16x4_t,
+        vaddlvq_u8,
+        vandq_u8,
+        vbicq_u8,
+        vbslq_u8,
+        vceqq_u8,
+        vcltq_u8,
+        vcltzq_s8,
+        vcombine_u8,
+        vcreate_u8,
+        vdupq_n_u8,
+        veorq_u8,
+        vextq_u8,
+        vgetq_lane_u16,
+        vgetq_lane_u32,
+        vgetq_lane_u64,
+        vld1q_u8,
+        vld3_u8,
+        vld3q_u8,
+        vmaxvq_u8,
+        vminvq_u8,
+        vmlaq_u8,
+        vorrq_u8,
+        vpaddq_u8,
+        vqtbl1q_u8,
+        vqtbl2q_u8,
+        vqtbl4q_u8,
+        vreinterpretq_s8_u8,
+        vreinterpretq_u8_u64,
+        vreinterpretq_u16_u8,
+        vreinterpretq_u32_u8,
+        vreinterpretq_u64_u8,
+        vshrq_n_u8,
+        vsliq_n_u8,
+        vst1q_u8,
+        vst3q_u8,
+        vsubq_u8,
+        vtstq_u8,
+        vzip1q_u64,
+        vzip2q_u64,
+    },
+    asm,
 };
 
 /// Sixteen bytes in a NEON register.
@@ -135,6 +147,17 @@ impl Vector for Neon {
             let letter = vcltq_u8(vsubq_u8(vorrq_u8(self.0, vdupq_n_u8(0x20)), vdupq_n_u8(b'a')), vdupq_n_u8(6));
             vorrq_u8(digit, letter)
         }))
+    }
+
+    #[inline(always)]
+    fn opaque(self) -> Neon {
+        let lanes: uint8x16_t;
+        #[expect(unsafe_code, reason = "an empty `asm!` whose result the compiler knows nothing of")]
+        // SAFETY: it has no instruction, and gives the register back as it got it.
+        unsafe {
+            asm!("/* {0:v} */", inlateout(vreg) self.0 => lanes, options(pure, nomem, nostack, preserves_flags));
+        }
+        Neon(lanes)
     }
 
     #[inline(always)]
@@ -210,6 +233,16 @@ impl Lookup for Neon {
     fn high(self) -> Neon {
         Neon(vector_op!(vcltzq_s8(vreinterpretq_s8_u8(self.0))))
     }
+
+    #[inline(always)]
+    fn less(self, other: Neon) -> Neon {
+        Neon(vector_op!(vsubq_u8(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn total(self) -> usize {
+        usize::from(vector_op!(vaddlvq_u8(self.0)))
+    }
 }
 
 impl Words for Neon {
@@ -247,34 +280,66 @@ impl Expand for Neon {
     }
 
     #[inline(always)]
-    fn shuffle(low: Neon, high: Neon, index: Neon) -> Neon {
-        Neon(vector_op!(vqtbl2q_u8(uint8x16x2_t(low.0, high.0), index.0)))
-    }
-
-    #[inline(always)]
-    fn upper(self) -> Neon {
-        Neon(vector_op!(vextq_u8::<8>(self.0, self.0)))
-    }
-
-    #[inline(always)]
-    fn store_low(self, out: &mut [u8; 8]) {
-        #[expect(unsafe_code, reason = "a vector store writes through a pointer")]
-        // SAFETY: a `Neon` value exists only where the CPU has NEON, the array is the eight writable bytes that
-        // `vst1_u8` writes, and it needs no alignment.
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn store_at(self, out: *mut u8) {
+        // SAFETY: a `Neon` value exists only where the CPU has NEON, the caller has sixteen writable bytes from `out`
+        // on, and `vst1q_u8` needs no alignment.
         unsafe {
-            vst1_u8(out.as_mut_ptr(), vget_low_u8(self.0));
+            vst1q_u8(out, self.0);
         }
     }
 
     #[inline(always)]
-    fn store(self, out: &mut [u8; 16]) {
-        #[expect(unsafe_code, reason = "a vector store writes through a pointer")]
-        // SAFETY: a `Neon` value exists only where the CPU has NEON, the array is sixteen writable bytes, and `vst1q_u8`
-        // needs no alignment.
-        unsafe {
-            vst1q_u8(out.as_mut_ptr(), self.0);
-        }
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn spell(self, digits: Neon, kept: u64, out: *mut u8) -> usize {
+        let (high, low) = self.digits(digits);
+        let (copied_front, copied_back) = self.halves(high);
+        let (escape_front, escape_back) = low.halves(self.splat(b'%'));
+        let [front, back, ..] = kept.to_le_bytes();
+        // SAFETY: the caller has room for 32 bytes from where the output of the last eight lanes starts, which is no
+        // earlier than here.
+        let len = unsafe { spell_eight(copied_front, escape_front, front, out) };
+        // SAFETY: the output of the last eight lanes starts here, and the caller has room for 32 bytes.
+        let more = unsafe { spell_eight(copied_back, escape_back, back, out.add(len)) };
+        len + more
     }
+
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn spell_eight(self, digits: Neon, kept: u8, out: *mut u8) -> usize {
+        let (high, low) = self.digits(digits);
+        let (copied, _) = self.halves(high);
+        let (escape, _) = low.halves(self.splat(b'%'));
+        // SAFETY: the caller's promise is the same.
+        unsafe { spell_eight(copied, escape, kept, out) }
+    }
+}
+
+/// Writes the output of eight bytes to `out` and returns its length: the entry of [`EIGHTS`] for `kept`, the bytes that
+/// stay, picks it from `copied`, the bytes as copied and their high digits, and `escape`, their low digits and `%`.
+/// Both vectors are stored whatever the length.
+///
+/// # Safety
+///
+/// The 32 bytes from `out` on are writable.
+#[inline(always)]
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+unsafe fn spell_eight(copied: Neon, escape: Neon, kept: u8, out: *mut u8) -> usize {
+    #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
+    let entry = &EIGHTS.0[usize::from(kept)];
+    let [front, back] = entry;
+    let (front, back) = (copied.load(front), copied.load(back));
+    let source = uint8x16x2_t(copied.0, escape.0);
+    let (front, back) = vector_op!((Neon(vqtbl2q_u8(source, front.0)), Neon(vqtbl2q_u8(source, back.0))));
+    // SAFETY: the caller has 32 writable bytes from `out` on.
+    unsafe {
+        front.store_at(out);
+    }
+    // SAFETY: the caller has 32 writable bytes from `out` on.
+    unsafe {
+        back.store_at(out.add(16));
+    }
+    eight_len(entry)
 }
 
 impl DecodeLanes for Neon {
@@ -297,11 +362,8 @@ impl DecodeLanes for Neon {
 
     #[inline(always)]
     fn hex_value(self) -> Neon {
-        // Whichever of the two ranges a digit is not in puts it far above the value the other gives.
-        Neon(vector_op!(vminq_u8(
-            vsubq_u8(self.0, vdupq_n_u8(b'0')),
-            vsubq_u8(vorrq_u8(self.0, vdupq_n_u8(0x20)), vdupq_n_u8(b'a' - 10))
-        )))
+        // The low four bits of `0` to `9` are their value, and those of a letter, which alone has bit 6, nine less.
+        Neon(vector_op!(vmlaq_u8(self.0, vshrq_n_u8::<6>(self.0), vdupq_n_u8(9))))
     }
 
     #[inline(always)]
@@ -322,6 +384,138 @@ impl DecodeLanes for Neon {
     #[inline(always)]
     fn select(mask: Neon, yes: Neon, no: Neon) -> Neon {
         Neon(vector_op!(vbslq_u8(mask.0, yes.0, no.0)))
+    }
+}
+
+/// The value of every byte from `0` on that is a hex digit, with bit 4 set, and zero for the others.
+const HEX_DIGITS: &[[u8; 16]; 4] = &{
+    let mut table = [[0; 16]; 4];
+    let mut rest = table.as_flattened_mut();
+    let mut byte = b'0';
+    while let [entry, tail @ ..] = rest {
+        *entry = match byte {
+            b'0'..=b'9' => 0x10 | (byte - b'0'),
+            b'A'..=b'F' => 0x10 | (byte - b'A' + 10),
+            b'a'..=b'f' => 0x10 | (byte - b'a' + 10),
+            _ => 0,
+        };
+        byte += 1;
+        rest = tail;
+    }
+    table
+};
+
+impl Compact for Neon {
+    const ALONE: bool = true;
+
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    #[inline(always)]
+    unsafe fn spell_alone(self, digits: Neon, out: *mut u8) {
+        let (high, low) = self.digits(digits);
+        let escapes = uint8x16x3_t(self.splat(b'%').0, high.0, low.0);
+        // SAFETY: a `Neon` value exists only where the CPU has NEON, the caller has 48 writable bytes from `out` on,
+        // and `vst3q_u8` needs no alignment.
+        unsafe {
+            vst3q_u8(out, escapes);
+        }
+    }
+
+    #[expect(unsafe_code, reason = "a kernel that reads and writes through pointers")]
+    #[inline(always)]
+    unsafe fn decode_alone(self, from: *const u8, octets: usize, checks: bool, out: *mut u8) -> bool {
+        let (percents, high, low) = if octets == 16 {
+            // SAFETY: a `Neon` value exists only where the CPU has NEON, the caller has 48 readable bytes from `from`
+            // on, and `vld3q_u8` needs no alignment.
+            let uint8x16x3_t(percents, high, low) = unsafe { vld3q_u8(from) };
+            (percents, high, low)
+        } else {
+            // SAFETY: as above, for 24 bytes.
+            let uint8x8x3_t(percents, high, low) = unsafe { vld3_u8(from) };
+            vector_op!((vcombine_u8(percents, percents), vcombine_u8(high, high), vcombine_u8(low, low)))
+        };
+        let (high, low) = (Neon(high).digit(checks), Neon(low).digit(checks));
+        let mut escapes = Neon(percents).eq(self.splat(b'%')).opaque();
+        if checks {
+            escapes = escapes.and(Neon::both_digits(high, low).opaque());
+        }
+        let decoded = Neon::pack(high, low);
+        if octets == 16 {
+            // SAFETY: the caller has sixteen writable bytes from `out` on.
+            unsafe {
+                decoded.store_at(out);
+            }
+        } else {
+            let half = vector_op!(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(decoded.0)));
+            // SAFETY: the caller has eight writable bytes from `out` on.
+            unsafe {
+                out.cast::<u64>().write_unaligned(half);
+            }
+        }
+        escapes.all()
+    }
+
+    #[inline(always)]
+    fn compaction(self, dropped: [u8; 2]) -> Neon {
+        let [front, back] = compaction_of(dropped);
+        self.words(front, back)
+    }
+
+    #[inline(always)]
+    fn digit(self, checks: bool) -> Neon {
+        if !checks {
+            return self.hex_value();
+        }
+        // The digits lie within 55 values from `0` on, so a table of 64 entries gives each its value, and zero for any
+        // other byte. Bit 4 marks a digit, and goes when the values of two are put together.
+        let [a, b, c, d] = HEX_DIGITS;
+        let table = uint8x16x4_t(self.load(a).0, self.load(b).0, self.load(c).0, self.load(d).0);
+        Neon(vector_op!(vqtbl4q_u8(table, vsubq_u8(self.0, vdupq_n_u8(b'0')))))
+    }
+
+    #[inline(always)]
+    fn both_digits(first: Neon, second: Neon) -> Neon {
+        Neon(vector_op!(vtstq_u8(first.0, second.0)))
+    }
+
+    #[inline(always)]
+    fn faults(self, first: Neon, second: Neon, so_far: Neon) -> Neon {
+        // Bit 4 is set in the values of digits alone, so it stays in the lanes that lack one.
+        so_far.or(Neon(vector_op!(vbicq_u8(self.0, vandq_u8(first.0, second.0)))))
+    }
+
+    #[inline(always)]
+    fn any_fault(self) -> bool {
+        self.and(self.splat(0x10)).any()
+    }
+
+    #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+    #[inline(always)]
+    unsafe fn load_at(self, from: *const u8) -> Neon {
+        // SAFETY: a `Neon` value exists only where the CPU has NEON, the caller has sixteen readable bytes from `from`
+        // on, and `vld1q_u8` needs no alignment.
+        Neon(unsafe { vld1q_u8(from) })
+    }
+
+    #[inline(always)]
+    fn before(self, previous: Neon) -> Neon {
+        Neon(vector_op!(vextq_u8::<15>(previous.0, self.0)))
+    }
+
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    unsafe fn compact(self, dropped: [u8; 2], out: *mut u8) -> usize {
+        let lanes = vector_op!(vreinterpretq_u64_u8(self.pick(self.compaction(dropped)).0));
+        let [len, more] = dropped.map(kept_of);
+        let (front, back) = vector_op!((vgetq_lane_u64::<0>(lanes), vgetq_lane_u64::<1>(lanes)));
+        // SAFETY: the caller has sixteen writable bytes from `out` on, of which this writes the first eight.
+        unsafe {
+            out.cast::<u64>().write_unaligned(front);
+        }
+        // SAFETY: as above, and the first half gave at most eight bytes, so eight more are writable from its end on.
+        unsafe {
+            out.add(len).cast::<u64>().write_unaligned(back);
+        }
+        len + more
     }
 }
 
@@ -370,22 +564,28 @@ fn stops_medium(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
     stops::stops_medium(Neon::new(), src, ascii, high)
 }
 
-/// Escapes `src` into `out` as `escapes` says, sixteen bytes at a time and the end of the input too, and returns how
-/// many bytes it read and wrote.
-pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
-    encoder::encode(Neon::new(), src, escapes, out)
+/// Escapes `src`, 32 bytes or more, into `room` as `escapes` says, and returns how many bytes it read and wrote. With
+/// `fits` it asks at no step whether there is room.
+///
+/// # Safety
+///
+/// `fits` is false, or the output of `src` and [`SLACK`](crate::scan::room::SLACK) bytes more fit `room`.
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+pub(crate) unsafe fn encode(src: &[u8], escapes: &Escapes, room: &mut Room<'_>, fits: bool) -> (usize, usize) {
+    // SAFETY: the caller's promise is the same.
+    unsafe { encoder::encode(Pair::new(Neon::new()), src, escapes, room, fits) }
 }
 
 /// Escapes the bytes of `src`, which fills `N` sixteens, that `stops` marks, as `spelling` says, into `out`, and
 /// returns the length of the output.
-pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
-    encoder::escape_small::<_, N, ROOM>(Neon::new(), src, stops, spelling, out)
+pub(crate) fn escape_small<const N: usize, const ROOM: usize>(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling, out: Slot<'_, ROOM>) -> usize {
+    encoder::escape_small::<_, N, ROOM>(Pair::new(Neon::new()), src, stops, spelling, out)
 }
 
-/// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into a new string.
+/// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into a new vector.
 #[cfg(feature = "alloc")]
 #[inline(always)]
-pub(crate) fn escape_to_string(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling) -> String {
+pub(crate) fn escape_to_vec(src: &[u8], stops: u64, _ascii: AsciiBits, spelling: Spelling) -> Vec<u8> {
     if src.len() <= 16 {
         escape_one(src, stops, spelling)
     } else {
@@ -393,18 +593,18 @@ pub(crate) fn escape_to_string(src: &[u8], stops: u64, _ascii: AsciiBits, spelli
     }
 }
 
-/// [`escape_to_string`] of at most sixteen bytes, out of line, so that it saves its own registers alone.
+/// [`escape_to_vec`] of at most sixteen bytes, out of line, so that it saves its own registers alone.
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn escape_one(src: &[u8], stops: u64, spelling: Spelling) -> String {
-    encoder::escape_one(Neon::new(), src, stops, spelling)
+fn escape_one(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
+    encoder::escape_one(Pair::new(Neon::new()), src, stops, spelling)
 }
 
-/// [`escape_to_string`] of 17 to 63 bytes, out of line for the same reason.
+/// [`escape_to_vec`] of 17 to 63 bytes, out of line for the same reason.
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn escape_more(src: &[u8], stops: u64, spelling: Spelling) -> String {
-    encoder::escape_more(Neon::new(), src, stops, spelling)
+fn escape_more(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
+    encoder::escape_more(Pair::new(Neon::new()), src, stops, spelling)
 }
 
 /// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check.
@@ -472,7 +672,7 @@ fn decode_sixteens<M: Mode, F: Stored, const N: usize>(finish: F) -> F::Answer {
 /// Decodes the input of `finish`, 64 bytes or more, in which nothing changes before `first`, in mode `M`.
 #[inline(never)]
 pub(crate) fn decode_long<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
-    decoder::decode_long::<_, M, F>(Neon::new(), finish, first)
+    decoder::decode_long::<_, M, F>(Pair::new(Neon::new()), finish, first)
 }
 
 /// Each entry point of the backend beside the dispatch, for the tests and fuzz targets that compare backends.
@@ -485,9 +685,17 @@ pub(crate) fn variants() -> Variants {
                 stops,
                 ascii,
                 spelling,
-                out.first_chunk_mut()?
+                Room::of(out).slot()?
             )))
         })
+    };
+    let kernel: Encode = |src, escapes, room| {
+        let fits = fits(src, escapes, room);
+        #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+        // SAFETY: `fits` says that the output and the slack fit.
+        unsafe {
+            encode(src, escapes, room, fits)
+        }
     };
     let validates: [(&str, Validate); 2] = [("neon_short", |bytes| short_check(validate_short, validate_medium, bytes)), ("neon", validate)];
     Variants {
@@ -495,7 +703,7 @@ pub(crate) fn variants() -> Variants {
         find_stop_shorts: Vec::from([("neon", find_stop_short as FindStop)]),
         count_stop_shorts: Vec::from([("neon", count_stops_short as CountStops)]),
         count_stops: Vec::from([("neon", count_stops as CountStops)]),
-        encodes: Vec::from([("neon", encode as Encode)]),
+        encodes: Vec::from([("neon", kernel)]),
         encode_shorts: Vec::from([("neon", small)]),
         validates: Vec::from(validates),
     }

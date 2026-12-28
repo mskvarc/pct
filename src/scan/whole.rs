@@ -14,6 +14,7 @@ use crate::{
     ErrorKind,
     scan::{
         NoRoom,
+        Room,
         SMALL,
         backend,
         decode_into,
@@ -95,14 +96,16 @@ pub(crate) fn decode<M: DecodeWhole>(bytes: &[u8]) -> M::Answer<'_> {
 /// Decodes the whole of `bytes` in mode `M`, one that is not strict, to the end of `out`.
 pub(crate) fn decode_onto<M: Mode>(bytes: &[u8], out: &mut Vec<u8>) {
     const { assert!(!M::STRICT, "a strict mode reports a fault, which this has no place for") };
-    let start = out.len();
     // No output is longer than its input, so there is room for any, and no other mode reports a fault.
-    out.resize(start + bytes.len(), 0);
-    let len = match decode_into::<M>(bytes, out.get_mut(start..).unwrap_or_default()) {
-        Ok(Ok(len)) => len,
-        Ok(Err(_)) | Err(NoRoom) => 0,
-    };
-    out.truncate(start + len);
+    out.reserve(bytes.len());
+    if let Ok(Ok(len)) = decode_into::<M>(bytes, Room::spare(out)) {
+        debug_assert!(len <= out.capacity() - out.len(), "a room of fewer than {len} bytes was filled");
+        #[expect(unsafe_code, reason = "the decoder wrote the bytes past the length of the vector")]
+        // SAFETY: the decoder wrote the first `len` bytes of the room, which is the spare capacity.
+        unsafe {
+            out.set_len(out.len() + len);
+        }
+    }
 }
 
 /// What a decoder of a whole input answers: built where the decoding ends, so that no layer above it unpacks one result
@@ -204,16 +207,22 @@ impl<'a, R: Decoded<'a>> Finish for Whole<'a, R> {
         R::octets(new_vector(out, len))
     }
 
+    #[expect(unsafe_code, reason = "a vector takes the length that the decoder gives")]
     #[inline(always)]
-    fn in_place<D: InPlace>(self, first: usize, decoder: D) -> R {
+    unsafe fn in_place<D: InPlace>(self, first: usize, decoder: D) -> R {
         let (head, rest) = split_first(self.src, first);
-        // No output is longer than its input, so the vector has room for any.
-        let mut octets = Vec::with_capacity(self.src.len());
+        // No output is longer than its input, so the vector has room for any, and for the stores of a last step past
+        // it.
+        let mut octets = Vec::with_capacity(self.src.len() + 32);
         octets.extend_from_slice(head);
-        octets.resize(self.src.len(), 0);
-        match decoder.decode(rest, octets.get_mut(head.len()..).unwrap_or_default()) {
+        match decoder.decode(rest, &mut Room::spare(&mut octets)) {
             Ok(Ok(len)) => {
-                octets.truncate(head.len() + len);
+                debug_assert!(len <= octets.capacity() - octets.len(), "a room of fewer than {len} bytes was filled");
+                // SAFETY: the caller says that the decoder wrote the first `len` bytes of the room, which is the spare
+                // capacity.
+                unsafe {
+                    octets.set_len(octets.len() + len);
+                }
                 R::octets(octets)
             }
             Ok(Err(at)) => R::fault(head.len() + at),

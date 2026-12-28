@@ -202,7 +202,7 @@ The default feature is `std`. With default features off, the crate still validat
 ## Correctness
 
 - No input makes any function panic.
-- `unsafe` is denied except in the vector code, in the pointer casts between `str` and `Pct`, and where output that is ASCII alone becomes text without a UTF-8 check.
+- `unsafe` is denied except in the vector code, where output goes to memory that is not initialised yet, in the pointer casts between `str` and `Pct`, and where output that is known to be UTF-8 becomes text without a check.
 - Each fast path is tested and fuzzed against a reference transcribed from its specification, and each SIMD backend against the scalar code.
 - The conformance cases are the web-platform-tests for WHATWG URL and forms, the httpwg tests for Structured Fields, the greenbytes tc2231 cases for `Content-Disposition`, and the examples of each RFC.
 - Typed reading of forms is tested against an independent implementation on generated forms, and its lists against the values that `form::parse` gives each name.

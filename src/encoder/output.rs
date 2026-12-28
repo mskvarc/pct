@@ -59,7 +59,11 @@ impl Write for SliceSink<'_> {
 impl Output for SliceSink<'_> {
     fn encoded(&mut self, encoded: &Encoded<'_>) -> fmt::Result {
         let len = encoded.write_to_slice(self.room()).ok_or(fmt::Error)?;
-        self.advance(len);
+        #[expect(unsafe_code, reason = "the encoder says how many bytes it wrote")]
+        // SAFETY: the encoder wrote the first `len` bytes of the room.
+        unsafe {
+            self.advance(len);
+        }
         Ok(())
     }
 }

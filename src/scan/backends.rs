@@ -17,19 +17,18 @@ use crate::scan::{
     Filled,
     HighBytes,
     NoRoom,
+    Room,
+    SHORT,
     ScanClass,
     Spelling,
     backend,
     finish::Slice,
     mode::{Mode, Valid},
+    room::SLACK,
     room_for,
     scalar,
 };
-#[cfg(feature = "alloc")]
-use alloc::string::String;
 use alloc::vec::Vec;
-#[cfg(feature = "alloc")]
-use core::str;
 
 /// A class scan under test.
 pub(crate) type FindStop = fn(&[u8], &ScanClass) -> usize;
@@ -41,7 +40,7 @@ pub(crate) type Decode = fn(&[u8], &mut Vec<u8>) -> Option<usize>;
 /// A count of the bytes a class stops at, under test.
 pub(crate) type CountStops = fn(&[u8], &ScanClass) -> usize;
 /// An escaping kernel under test.
-pub(crate) type Encode = fn(&[u8], &Escapes, &mut [u8]) -> (usize, usize);
+pub(crate) type Encode = fn(&[u8], &Escapes, &mut Room<'_>) -> (usize, usize);
 
 /// A short escaping under test, given the room of input shorter than [`SMALL`](scan::SMALL) bytes: `None` when every
 /// byte stays as it is.
@@ -49,12 +48,12 @@ pub(crate) type EncodeShort = fn(&[u8], &Escapes, &mut [u8; room_for(4)]) -> Opt
 
 /// The scan before a short escaping, given the ASCII bytes of the class and its treatment of non-ASCII bytes.
 pub(crate) type StopsSmall = fn(&[u8], AsciiBits, HighBytes) -> u64;
-/// The escaping after that scan, given what it found and the class again, into the room at the start of a slice that the number of sixteens
-/// of the input takes.
+/// The escaping after that scan, given what it found and the class again, into the room at the start of a slice that
+/// the number of sixteens of the input takes.
 pub(crate) type EscapeSmall = fn(&[u8], u64, AsciiBits, Spelling, &mut [u8]) -> Option<usize>;
-/// The same into a new string.
+/// The same into a new vector.
 #[cfg(feature = "alloc")]
-pub(crate) type EscapeToString = fn(&[u8], u64, AsciiBits, Spelling) -> String;
+pub(crate) type EscapeToVec = fn(&[u8], u64, AsciiBits, Spelling) -> Vec<u8>;
 
 /// The entry points a backend adds to the comparisons, each by name. The portable backend adds its short scans alone,
 /// since the dispatch is its entry point for the rest.
@@ -68,7 +67,7 @@ pub(crate) struct Variants {
     pub(crate) count_stop_shorts: Vec<(&'static str, CountStops)>,
     /// Counts of stops.
     pub(crate) count_stops: Vec<(&'static str, CountStops)>,
-    /// Escaping kernels, which leave input of fewer than four bytes to their caller.
+    /// Escaping kernels, which leave input of fewer than 32 bytes to their caller.
     pub(crate) encodes: Vec<(&'static str, Encode)>,
     /// Escapings of input shorter than 64 bytes in one step.
     pub(crate) encode_shorts: Vec<(&'static str, EncodeShort)>,
@@ -91,7 +90,7 @@ fn dispatched(src: &[u8], escapes: &Escapes, out: &mut [u8; room_for(4)]) -> Opt
             stops,
             ascii,
             spelling,
-            out.first_chunk_mut()?
+            Room::of(out).slot()?
         )))
     })
 }
@@ -100,25 +99,21 @@ fn dispatched(src: &[u8], escapes: &Escapes, out: &mut [u8; room_for(4)]) -> Opt
 fn scalar_spelled(src: &[u8], escapes: &Escapes, out: &mut [u8; room_for(4)]) -> Option<usize> {
     let stops: StopsSmall = |src, ascii, high| u64::from(scalar::find_stop(src, &ScanClass::from_ascii(ascii, high)) != src.len());
     spelled_small(src, escapes, out, stops, |src, _, ascii, spelling, out| {
-        Some(scalar::escape_small::<{ room_for(4) }>(src, ascii, spelling, out.first_chunk_mut()?))
+        Some(scalar::escape_small::<{ room_for(4) }>(src, ascii, spelling, Room::of(out).slot()?))
     })
 }
 
-/// Escapes `src` into `out` by way of the new string that `string` makes from what `stops` finds. Bytes that are no
-/// UTF-8 and that the class passes take the escaping into a buffer, since a string cannot hold them.
+/// Escapes `src` into `out` by way of the new vector that `vector` makes from what `stops` finds.
 #[cfg(feature = "alloc")]
-pub(crate) fn spelled_string(src: &[u8], escapes: &Escapes, out: &mut [u8; room_for(4)], stops: StopsSmall, string: EscapeToString) -> Option<usize> {
+pub(crate) fn spelled_vector(src: &[u8], escapes: &Escapes, out: &mut [u8; room_for(4)], stops: StopsSmall, vector: EscapeToVec) -> Option<usize> {
     let (ascii, spelling) = escapes.short();
-    if spelling.high == HighBytes::Pass && str::from_utf8(src).is_err() {
-        return dispatched(src, escapes, out);
-    }
     let stops = stops(src, ascii, spelling.high);
     if stops == 0 {
         return None;
     }
-    let text = string(src, stops, ascii, spelling);
-    out.get_mut(..text.len())?.copy_from_slice(text.as_bytes());
-    Some(text.len())
+    let octets = vector(src, stops, ascii, spelling);
+    out.get_mut(..octets.len())?.copy_from_slice(&octets);
+    Some(octets.len())
 }
 
 /// Checks the escapes of `bytes` by `short` up to [`TWO_VECTORS`](scan::TWO_VECTORS) bytes, by `medium` below
@@ -180,7 +175,7 @@ pub(crate) fn into_slices<M: Mode>(src: &[u8], into: impl Fn(&mut [u8]) -> Fille
 pub(crate) fn scalar_decoded(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     assert_eq!(
-        into_slices::<Valid>(src, |slice| scalar::decode::<Valid>(src, slice), &mut out),
+        into_slices::<Valid>(src, |slice| scalar::decode::<Valid>(src, &mut Room::of(slice)), &mut out),
         None,
         "valid input has no fault"
     );
@@ -240,7 +235,7 @@ pub(crate) fn count_stops() -> Vec<(&'static str, CountStops)> {
     with_backend(common, backend::variants().count_stops)
 }
 
-/// The escaping kernels this CPU runs. A vector kernel leaves input of fewer than four bytes to its caller.
+/// The escaping kernels this CPU runs. A vector kernel leaves input of fewer than 32 bytes to its caller.
 pub(crate) fn encodes() -> Vec<(&'static str, Encode)> {
     let common: [(&str, Encode); 2] = [("dispatch", scan::encode), ("scalar", scalar::encode)];
     with_backend(common, backend::variants().encodes)
@@ -251,22 +246,36 @@ pub(crate) fn encode_shorts() -> Vec<(&'static str, EncodeShort)> {
     let common: [(&str, EncodeShort); 2] = [("small", dispatched), ("scalar", scalar_spelled)];
     #[cfg(feature = "alloc")]
     let common = common.into_iter().chain([(
-        "string",
-        (|src, escapes, out| spelled_string(src, escapes, out, scan::stops_small, scan::escape_to_string)) as EncodeShort,
+        "vector",
+        (|src, escapes, out| spelled_vector(src, escapes, out, scan::stops_small, scan::escape_to_vec)) as EncodeShort,
     )]);
     with_backend(common, backend::variants().encode_shorts)
 }
 
+/// Whether the output of `src` by `escapes` fits `room` with the slack that lets a kernel write without asking.
+pub(crate) fn fits(src: &[u8], escapes: &Escapes, room: &Room<'_>) -> bool {
+    room.len() >= scalar_len(src, escapes) + SLACK
+}
+
+/// The length of the output of `src` by `escapes`, a byte at a time.
+fn scalar_len(src: &[u8], escapes: &Escapes) -> usize {
+    src.iter().map(|&byte| usize::from(escapes.word(byte).to_le_bytes()[3])).sum()
+}
+
 /// The whole output of `encode` for `src`, called again and again as an encoder calls it, with `room` bytes of room per
-/// call: the bytes a kernel leaves go to the scalar loop.
+/// call, whose bytes past the output of a call it must not count: the bytes a kernel leaves go to the scalar loop.
 pub(crate) fn encode_all(encode: Encode, src: &[u8], escapes: &Escapes, room: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buffer = alloc::vec![0; room];
     let mut at = 0;
     while let Some(rest) = src.get(at..).filter(|rest| !rest.is_empty()) {
-        let (mut read, mut written) = encode(rest, escapes, &mut buffer);
+        let (mut read, mut written) = if rest.len() < SHORT {
+            (0, 0)
+        } else {
+            encode(rest, escapes, &mut Room::of(&mut buffer))
+        };
         if read == 0 {
-            (read, written) = scalar::encode(rest, escapes, &mut buffer);
+            (read, written) = scalar::encode(rest, escapes, &mut Room::of(&mut buffer));
         }
         out.extend_from_slice(buffer.get(..written).unwrap_or_default());
         at += read;
@@ -287,16 +296,20 @@ pub(crate) fn validates() -> Vec<(&'static str, Validate)> {
 /// The decoders this CPU runs in mode `M`: into a caller's slice, and into a whole answer, which needs an allocator.
 pub(crate) fn decodes<M: ModeUnderTest>() -> Vec<(&'static str, Decode)> {
     let mut common: Vec<(&str, Decode)> = Vec::new();
-    common.push(("into", |src, out| into_slices::<M>(src, |slice| scan::decode_into::<M>(src, slice), out)));
-    common.push(("scalar", |src, out| into_slices::<M>(src, |slice| scalar::decode::<M>(src, slice), out)));
+    common.push(("into", |src, out| {
+        into_slices::<M>(src, |slice| scan::decode_into::<M>(src, Room::of(slice)), out)
+    }));
+    common.push(("scalar", |src, out| {
+        into_slices::<M>(src, |slice| scalar::decode::<M>(src, &mut Room::of(slice)), out)
+    }));
     common.push(("scalar_small", |src, out| {
         into_slices::<M>(
             src,
             |slice| {
                 if src.len() < scan::SMALL {
-                    scalar::decode_small::<M, _>(Slice::new(src, slice))
+                    scalar::decode_small::<M, _>(Slice::new(src, Room::of(slice)))
                 } else {
-                    scalar::decode::<M>(src, slice)
+                    scalar::decode::<M>(src, &mut Room::of(slice))
                 }
             },
             out,

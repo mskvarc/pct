@@ -18,44 +18,40 @@ use crate::scan::{
     Filled,
     HighBytes,
     NoRoom,
+    Room,
     ScanClass,
+    Slot,
     Spelling,
     mode::Mode,
-    simd::{
-        decoder::Stored,
-        encoder::{RUN, hex_digits},
-    },
+    simd::{decoder::Stored, encoder::hex_digits},
 };
-use core::{
-    arch::x86_64::{
-        __m512i,
-        _mm512_add_epi8,
-        _mm512_and_si512,
-        _mm512_bitshuffle_epi64_mask,
-        _mm512_cmpeq_epi8_mask,
-        _mm512_cmple_epu8_mask,
-        _mm512_loadu_si512,
-        _mm512_mask_add_epi8,
-        _mm512_mask_blend_epi8,
-        _mm512_mask_mov_epi8,
-        _mm512_mask_storeu_epi8,
-        _mm512_maskz_compress_epi8,
-        _mm512_maskz_loadu_epi8,
-        _mm512_maskz_mov_epi8,
-        _mm512_movepi8_mask,
-        _mm512_or_si512,
-        _mm512_permutexvar_epi8,
-        _mm512_set1_epi8,
-        _mm512_set1_epi64,
-        _mm512_shuffle_i32x4,
-        _mm512_slli_epi16,
-        _mm512_srli_epi16,
-        _mm512_storeu_si512,
-        _mm512_sub_epi8,
-        _mm512_test_epi8_mask,
-        _pdep_u64,
-    },
-    hint,
+use core::arch::x86_64::{
+    __m512i,
+    _mm512_add_epi8,
+    _mm512_and_si512,
+    _mm512_bitshuffle_epi64_mask,
+    _mm512_cmpeq_epi8_mask,
+    _mm512_cmple_epu8_mask,
+    _mm512_loadu_si512,
+    _mm512_mask_add_epi8,
+    _mm512_mask_blend_epi8,
+    _mm512_mask_mov_epi8,
+    _mm512_mask_storeu_epi8,
+    _mm512_maskz_compress_epi8,
+    _mm512_maskz_loadu_epi8,
+    _mm512_maskz_mov_epi8,
+    _mm512_movepi8_mask,
+    _mm512_or_si512,
+    _mm512_permutexvar_epi8,
+    _mm512_set1_epi8,
+    _mm512_set1_epi64,
+    _mm512_shuffle_i32x4,
+    _mm512_slli_epi16,
+    _mm512_srli_epi16,
+    _mm512_storeu_si512,
+    _mm512_sub_epi8,
+    _mm512_test_epi8_mask,
+    _pdep_u64,
 };
 
 /// Compiles the items it is given with every feature the kernels of this module use, the features [`avx512`] detects:
@@ -103,8 +99,8 @@ with_features! {
     }
 
     /// The decoder in mode `M`, with AVX-512.
-    pub(crate) fn decode_avx512<M: Mode>(src: &[u8], out: &mut [u8]) -> Filled {
-        decode::<M>(Avx512::new(), src, out)
+    pub(crate) fn decode_avx512<M: Mode>(src: &[u8], room: &mut Room<'_>) -> Filled {
+        decode::<M>(Avx512::new(), src, room)
     }
 
     /// The class scan, with AVX-512.
@@ -118,8 +114,8 @@ with_features! {
     }
 
     /// The escaping kernel, with AVX-512.
-    pub(crate) fn encode_avx512(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
-        encode(Avx512::new(), src, escapes, out)
+    pub(crate) fn encode_avx512(src: &[u8], escapes: &Escapes, room: &mut Room<'_>, fits: bool) -> (usize, usize) {
+        encode(Avx512::new(), src, escapes, room, fits)
     }
 
     /// The mask of the bytes a class stops at among fewer than 64, with AVX-512.
@@ -128,7 +124,7 @@ with_features! {
     }
 
     /// The escaping of input shorter than 64 bytes into a buffer, with AVX-512.
-    pub(crate) fn escape_small_avx512(src: &[u8], stops: u64, spelling: Spelling, out: &mut [u8]) -> usize {
+    pub(crate) fn escape_small_avx512<const ROOM: usize>(src: &[u8], stops: u64, spelling: Spelling, out: Slot<'_, ROOM>) -> usize {
         escape_small(Avx512::new(), src, stops, spelling, out)
     }
 }
@@ -299,14 +295,14 @@ impl Avx512 {
     /// Writes the first `len` lanes of `v` to the start of `out`, and nothing past them; `len` is at most 64 and at
     /// most the length of `out`.
     #[inline(always)]
-    fn store_first(self, v: Zmm, len: usize, out: &mut [u8]) {
+    fn store_first(self, v: Zmm, len: usize, mut out: Room<'_>) {
         let len = len.min(out.len());
         #[expect(unsafe_code, reason = "a vector store writes through a pointer")]
         // SAFETY: an `Avx512` value exists only where the CPU has AVX-512 BW, and the mask enables only the first `len`
         // lanes, all of which lie in `out`, the length of which bounds `len`; disabled lanes are neither written nor
         // fault.
         unsafe {
-            _mm512_mask_storeu_epi8(out.as_mut_ptr().cast(), lanes(len), v.0);
+            _mm512_mask_storeu_epi8(out.start().cast(), lanes(len), v.0);
         }
     }
 }
@@ -411,11 +407,11 @@ fn decode_small<M: Mode, F: Stored>(token: Avx512, finish: F) -> F::Answer {
     finish.output(&out, block.len)
 }
 
-/// Decodes `src`, which starts outside every escape, into `out` as the mode `M` says, 64 bytes at a time by
+/// Decodes `src`, which starts outside every escape, into `room` as the mode `M` says, 64 bytes at a time by
 /// [`decode_block`]. A block is stored whole where the input that follows it gives 64 more bytes of output at least, and
 /// only its own bytes from there, so that nothing past the output is written and a slice of the exact length suffices.
 #[inline(always)]
-fn decode<M: Mode>(token: Avx512, src: &[u8], out: &mut [u8]) -> Filled {
+fn decode<M: Mode>(token: Avx512, src: &[u8], room: &mut Room<'_>) -> Filled {
     let mut written = 0;
     let mut at = 0;
     let mut carry = 0u64;
@@ -424,14 +420,11 @@ fn decode<M: Mode>(token: Avx512, src: &[u8], out: &mut [u8]) -> Filled {
         if M::STRICT && block.faults != 0 {
             return Ok(Err(at + block.faults.trailing_zeros() as usize));
         }
-        let room = out.get_mut(written..).unwrap_or_default();
-        if room.len() < block.len {
+        if room.len() - written < block.len {
             return Err(NoRoom);
         }
-        match room.first_chunk_mut::<64>() {
-            Some(room) if src.len() - at >= 64 + 3 * 64 + 2 => token.store(block.out, room),
-            Some(_) | None => token.store_first(block.out, block.len, room),
-        }
+        let whole = room.len() - written >= 64 && src.len() - at >= 64 + 3 * 64 + 2;
+        token.store_first(block.out, if whole { 64 } else { block.len }, room.past(written));
         written += block.len;
         carry = block.carry;
         at += 64;
@@ -488,7 +481,7 @@ fn stops(token: Avx512, src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
 /// the two digit lanes of the escaped ones, whose mask the bit deposit spreads from the escaped bytes. No table depends
 /// on the escapes, and a chunk costs the same whatever it holds.
 #[inline(always)]
-fn expand(token: Avx512, chunk: &[u8], stops: u64, spelled: Spelled, out: &mut [u8]) -> usize {
+fn expand(token: Avx512, chunk: &[u8], stops: u64, spelled: Spelled, out: Room<'_>) -> usize {
     let v = token.broadcast(token.load(chunk));
     let present = lanes(chunk.len());
     let spaces = if spelled.plus { token.equal(v, b' ') } else { 0 };
@@ -512,28 +505,21 @@ fn expand(token: Avx512, chunk: &[u8], stops: u64, spelled: Spelled, out: &mut [
     written
 }
 
-/// Escapes `src` into `out` sixteen bytes at a time, as `escapes` says, and returns how many bytes it read and wrote.
-/// It stops when fewer than 48 bytes of `out` are left, and after [`RUN`] chunks in a row whose output is as long as
-/// they are, as the sixteen-lane kernels do, so that the caller copies the rest of that run. The last chunk is a masked
-/// load, so input of every length is read.
+/// Escapes `src` into `room` sixteen bytes at a time, as `escapes` says, and returns how many bytes it read and wrote.
+/// It stops when fewer than 48 bytes of `room` are left, unless `fits` says that the output fits. The last chunk is a
+/// masked load, so input of every length is read.
 #[inline(always)]
-fn encode(token: Avx512, src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+fn encode(token: Avx512, src: &[u8], escapes: &Escapes, room: &mut Room<'_>, fits: bool) -> (usize, usize) {
     let class = escapes.class();
-    let spelled = Spelled::new(token, escapes.spelling());
+    let spelled = Spelled::new(token, escapes.short().1);
     let mut at = 0;
     let mut written = 0;
-    let mut clean = 0;
     for chunk in src.chunks(16) {
-        let Some(room) = out.get_mut(written..).filter(|room| room.len() >= 48) else {
-            break;
-        };
-        let wrote = expand(token, chunk, stops(token, chunk, class.ascii(), class.high()), spelled, room);
-        written += wrote;
-        at += chunk.len();
-        clean = hint::select_unpredictable(wrote == chunk.len(), clean + 1, 0);
-        if clean >= RUN {
+        if !fits && room.len() - written < 48 {
             break;
         }
+        written += expand(token, chunk, stops(token, chunk, class.ascii(), class.high()), spelled, room.past(written));
+        at += chunk.len();
     }
     (at, written)
 }
@@ -541,11 +527,11 @@ fn encode(token: Avx512, src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usiz
 /// Escapes the bytes of `src`, shorter than 64 bytes, that `stops` marks, as `spelling` says, into `out` in up to four
 /// chunks, and returns the length of the output.
 #[inline(always)]
-fn escape_small(token: Avx512, src: &[u8], mut stops: u64, spelling: Spelling, out: &mut [u8]) -> usize {
+fn escape_small<const ROOM: usize>(token: Avx512, src: &[u8], mut stops: u64, spelling: Spelling, mut out: Slot<'_, ROOM>) -> usize {
     let spelled = Spelled::new(token, spelling);
     let mut written = 0;
     for chunk in src.chunks(16) {
-        written += expand(token, chunk, stops, spelled, out.get_mut(written..).unwrap_or_default());
+        written += expand(token, chunk, stops, spelled, out.room().past(written));
         stops >>= 16;
     }
     written

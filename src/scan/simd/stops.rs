@@ -84,9 +84,9 @@ pub(crate) fn find_stop<V: Lookup>(token: V, hay: &[u8], class: &ScanClass) -> u
 ///
 /// Sixteen to 31 bytes are the first and the last sixteen, in two vectors, and four to fifteen the vector of
 /// [`two_words`], whose lanes from `half` on hold the bytes that end the input, so that a stop there lies
-/// `len - 2 * half` places after its lane. The class comes as the two words of its ASCII bitmap and its treatment of non-ASCII bytes, by
-/// value, so that a caller across a call keeps it in registers. Fewer than four bytes are tested one at a time here, as
-/// every short kernel takes them, so that the caller's dispatch is the call alone.
+/// `len - 2 * half` places after its lane. The class comes as the two words of its ASCII bitmap and its treatment of
+/// non-ASCII bytes, by value, so that a caller across a call keeps it in registers. Fewer than four bytes are tested
+/// one at a time here, as every short kernel takes them, so that the caller's dispatch is the call alone.
 #[inline(always)]
 pub(crate) fn find_stop_short<V: Lookup + Words>(token: V, hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
     let len = hay.len();
@@ -216,15 +216,50 @@ pub(crate) fn count_stops_short<V: Lookup + Words>(token: V, hay: &[u8], ascii: 
 /// after them, without the lanes the chunks before already counted.
 #[inline(always)]
 pub(crate) fn count_stops<V: Lookup>(token: V, hay: &[u8], class: &ScanClass) -> usize {
-    let (lo, hi) = token.tables(class.ascii());
+    let tables = token.tables(class.ascii());
     let high = class.high();
     let (chunks, tail) = V::split(hay);
-    let count: usize = chunks
-        .iter()
-        .map(|chunk| stop_mask(kept(token.load(chunk), lo, hi, high)).count_ones() as usize)
-        .sum();
+    // Adding up the lanes of a vector of 32 takes as many steps as the masks of a few of them.
+    let count = if V::LANES == 32 && chunks.len() < 6 {
+        let mut count = 0;
+        for chunk in chunks {
+            count += stop_mask(kept_of(token, chunk, tables, high)).count_ones() as usize;
+        }
+        count
+    } else {
+        V::LANES * chunks.len() - count_kept(token, chunks, tables, high)
+    };
     match V::last(hay) {
-        Some(last) if !tail.is_empty() => count + (stop_mask(kept(token.load(last), lo, hi, high)) >> (V::LANES - tail.len())).count_ones() as usize,
+        Some(last) if !tail.is_empty() => count + (stop_mask(kept_of(token, last, tables, high)) >> (V::LANES - tail.len())).count_ones() as usize,
         Some(_) | None => count + scalar::count_stops(tail, class),
     }
+}
+
+/// `0xFF` in the lanes of `chunk` that the class of `tables` and `high` passes, and zero in the others.
+#[inline(always)]
+fn kept_of<V: Lookup>(token: V, chunk: &V::Chunk, (lo, hi): (V, V), high: HighBytes) -> V {
+    kept(token.load(chunk), lo, hi, high)
+}
+
+/// The number of bytes of `chunks` that the class of `tables` and `high` passes.
+///
+/// They are counted lane by lane, since `0xFF` is one less than nothing, and the lanes are added up before one of them
+/// can overflow. That takes one step for each chunk, where a mask and its ones take two or three.
+#[inline(always)]
+fn count_kept<V: Lookup>(token: V, chunks: &[V::Chunk], tables: (V, V), high: HighBytes) -> usize {
+    let mut count = 0;
+    for chunks in chunks.chunks(4 * 63) {
+        let (fours, rest) = chunks.as_chunks::<4>();
+        // Two counts, so that one subtraction need not wait for the one before.
+        let (mut even, mut odd) = (token.splat(0), token.splat(0));
+        for [first, second, third, fourth] in fours {
+            even = even.less(kept_of(token, first, tables, high)).less(kept_of(token, third, tables, high));
+            odd = odd.less(kept_of(token, second, tables, high)).less(kept_of(token, fourth, tables, high));
+        }
+        for chunk in rest {
+            even = even.less(kept_of(token, chunk, tables, high));
+        }
+        count += even.total() + odd.total();
+    }
+    count
 }

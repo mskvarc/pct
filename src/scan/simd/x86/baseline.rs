@@ -6,16 +6,19 @@ use crate::{
     hex,
     scan::{
         NoRoom,
+        Room,
         SliceSink,
-        copy_into,
+        Slot,
         mode::Valid,
         scalar,
         simd::{
             validator::{Marked, block_mask},
             vector::Vector,
         },
+        written,
     },
 };
+use core::mem::MaybeUninit;
 
 /// Decodes the block `block` of `src`, which starts at `start` and whose escapes are all valid and start at the bits of
 /// `escapes`, from its byte `cursor` on into `out`. Returns where it ends in the block, past it when its last escape
@@ -25,7 +28,7 @@ use crate::{
 /// kept in a sink, each run waited for the one before it to reach memory, and 4 KiB with one escape in twenty
 /// characters took 1.4 times as long (the x86 measurement of 2026-12-22).
 #[inline(always)]
-fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mut cursor: usize, out: &mut [u8; 64]) -> (usize, usize) {
+fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mut cursor: usize, mut out: Slot<'_, 64>) -> (usize, usize) {
     /// The octet of the escape at `at`, whose digits a valid input has.
     #[inline(always)]
     fn octet(src: &[u8], at: usize) -> u8 {
@@ -34,6 +37,8 @@ fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mu
             Some(_) | None => 0,
         }
     }
+    // A block gives a byte at most for each of its own, so everything below has room.
+    let mut out = out.room();
     let mut len = 0;
     if escapes.count_ones() > 8 {
         while let Some(&byte) = block.get(cursor) {
@@ -42,9 +47,7 @@ fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mu
             } else {
                 (octet(src, start + cursor), 3)
             };
-            if let Some(slot) = out.get_mut(len) {
-                *slot = byte;
-            }
+            out.word(len, &[byte]);
             len += 1;
             cursor += read;
         }
@@ -55,15 +58,13 @@ fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mu
         escapes &= escapes - 1;
         // Only input that breaks the precondition has a `%` among the digits of an escape.
         if let Some(run) = block.get(cursor..at) {
-            len = copy_into(out, len, run);
-            if let Some(slot) = out.get_mut(len) {
-                *slot = octet(src, start + at);
-            }
+            len = out.copy(len, run).unwrap_or(len);
+            out.word(len, &[octet(src, start + at)]);
             len += 1;
             cursor = at + 3;
         }
     }
-    len = copy_into(out, len, block.get(cursor..).unwrap_or_default());
+    len = out.copy(len, block.get(cursor..).unwrap_or_default()).unwrap_or(len);
     (cursor.max(64), len)
 }
 
@@ -72,10 +73,10 @@ fn decode_block(src: &[u8], start: usize, block: &[u8; 64], mut escapes: u64, mu
 /// Consecutive 64-byte blocks without `%` are copied in one piece, and [`decode_block`] decodes any other: into `out`
 /// where that has 64 bytes of room, and through a buffer near its end.
 #[inline(always)]
-pub(super) fn decode<V: Vector>(token: V, src: &[u8], out: &mut [u8]) -> Result<usize, NoRoom> {
+pub(super) fn decode<V: Vector>(token: V, src: &[u8], room: &mut Room<'_>) -> Result<usize, NoRoom> {
     let percent = token.splat(b'%');
     let (blocks, _) = src.as_chunks::<64>();
-    let mut out = SliceSink::new(out);
+    let mut out = SliceSink::over(room.past(0));
     // Everything before `read` is decoded; the blocks without a `%` after it wait for the next one with a `%`.
     let mut read = 0;
     for (n, block) in blocks.iter().enumerate() {
@@ -89,20 +90,27 @@ pub(super) fn decode<V: Vector>(token: V, src: &[u8], out: &mut [u8]) -> Result<
             read = start;
         }
         let cursor = read - start;
-        let end = if let Some(room) = out.room().first_chunk_mut::<64>() {
-            let (end, len) = decode_block(src, start, block, escapes, cursor, room);
-            out.advance(len);
+        let end = if let Some(slot) = out.room().slot::<64>() {
+            let (end, len) = decode_block(src, start, block, escapes, cursor, slot);
+            #[expect(unsafe_code, reason = "the decoding of a block says how many bytes it wrote")]
+            // SAFETY: the decoding wrote the first `len` bytes of the slot, which is where the room starts.
+            unsafe {
+                out.advance(len);
+            }
             end
         } else {
-            let mut buffer = [0u8; 64];
-            let (end, len) = decode_block(src, start, block, escapes, cursor, &mut buffer);
-            out.put(buffer.get(..len).unwrap_or_default())?;
+            let mut buffer = [MaybeUninit::uninit(); 64];
+            let (end, len) = decode_block(src, start, block, escapes, cursor, Slot::of(&mut buffer));
+            #[expect(unsafe_code, reason = "the decoding of a block says how many bytes it wrote")]
+            // SAFETY: the decoding wrote the first `len` bytes of the buffer.
+            let output = unsafe { written(&buffer, len) };
+            out.put(output)?;
             end
         };
         read = start + end;
     }
     let done = out.len();
-    let rest = scalar::decode::<Valid>(src.get(read..).unwrap_or_default(), out.room())?;
+    let rest = scalar::decode::<Valid>(src.get(read..).unwrap_or_default(), &mut out.room())?;
     // The mode of valid input reports no fault.
     Ok(done + rest.unwrap_or(0))
 }

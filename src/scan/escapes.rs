@@ -4,7 +4,7 @@
 use crate::{
     HexCase,
     hex,
-    scan::{AsciiBits, HighBytes, ScanClass},
+    scan::{AsciiBits, HighBytes, ScanClass, count_stops},
 };
 
 /// How the escaping scanners write an encoder's output: the bytes that stay as they are, the case of the hex digits of
@@ -14,6 +14,7 @@ use crate::{
 /// two hex digits follow, or keeps some non-ASCII characters and not others, looks at the bytes around and escapes
 /// without the scanners.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Escapes {
     /// The bytes copied as they are.
     class: ScanClass,
@@ -101,9 +102,8 @@ impl Escapes {
         Escapes::new(ScanClass::from_ascii(ascii, spelling.high), spelling.case, spelling.plus)
     }
 
-    /// The ASCII bytes of the class and the rest of the escaping, as the escaping of short input takes them, for the
-    /// tests that give it the escapings they build.
-    #[cfg(any(test, pct_fuzzing))]
+    /// The ASCII bytes of the class and the rest of the escaping, as the escaping of short input takes them.
+    #[inline]
     pub(crate) const fn short(&self) -> (AsciiBits, Spelling) {
         (self.class.ascii(), self.spelling)
     }
@@ -113,9 +113,14 @@ impl Escapes {
         &self.class
     }
 
-    /// The fate of non-ASCII bytes, the case of the hex digits and whether a space becomes `+`.
-    pub(crate) const fn spelling(&self) -> Spelling {
-        self.spelling
+    /// The length of the output for `src`: three bytes for each byte escaped, one for each byte copied and for a space
+    /// written as `+`, which is counted with the bytes copied, in the same pass. Inlined with the count of short input,
+    /// so that it takes a constant encoder's class in registers.
+    #[expect(clippy::inline_always, reason = "see above")]
+    #[inline(always)]
+    pub(crate) fn output_len(&self, src: &[u8]) -> usize {
+        let class = if self.spelling.plus { self.class.with_byte(b' ') } else { self.class };
+        src.len().saturating_add(count_stops(src, &class).saturating_mul(2))
     }
 
     /// What `byte` becomes, in the low three bytes in memory order, with its length in the top byte.

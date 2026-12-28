@@ -3,8 +3,9 @@
 #[cfg(feature = "alloc")]
 use crate::Error;
 use crate::scan::{
+    Room,
     SMALL,
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, into_slices, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, into_slices, short_check, spelled_small},
     finish::Slice,
     mode::Mode,
     room_for,
@@ -39,7 +40,7 @@ use crate::scan::{
 };
 #[cfg(feature = "alloc")]
 use crate::scan::{
-    backends::{EscapeToString, spelled_string, whole},
+    backends::{EscapeToVec, spelled_vector, whole},
     whole::Whole,
 };
 #[cfg(feature = "alloc")]
@@ -93,8 +94,22 @@ pub(crate) fn variants() -> Variants {
         ("avx2", avx2, |hay, class| feature_call!(count_stops_avx2(hay, class))),
     ];
     let encodes: [(&str, bool, Encode); 2] = [
-        ("ssse3", ssse3, |src, escapes, out| feature_call!(encode_ssse3(src, escapes, out))),
-        ("avx2", avx2, |src, escapes, out| feature_call!(encode_avx2(src, escapes, out))),
+        ("ssse3", ssse3, |src, escapes, room| {
+            let fits = fits(src, escapes, room);
+            #[expect(unsafe_code, reason = "calls a kernel compiled with a target feature, which writes through a pointer")]
+            // SAFETY: the entry is kept where the CPU has SSSE3, and `fits` says that the output and the slack fit.
+            unsafe {
+                encode_ssse3(src, escapes, room, fits)
+            }
+        }),
+        ("avx2", avx2, |src, escapes, room| {
+            let fits = fits(src, escapes, room);
+            #[expect(unsafe_code, reason = "calls a kernel compiled with a target feature, which writes through a pointer")]
+            // SAFETY: the entry is kept where the CPU has AVX2, and `fits` says that the output and the slack fit.
+            unsafe {
+                encode_avx2(src, escapes, room, fits)
+            }
+        }),
     ];
     let validates: [(&str, bool, Validate); 5] = [
         ("sse2_short", true, |bytes| short_check(validate_short, validate_medium, bytes)),
@@ -115,7 +130,10 @@ pub(crate) fn variants() -> Variants {
                 find_stop_shorts.into_iter().chain([("avx512", has, find)]).collect::<Vec<_>>(),
                 count_stop_shorts.into_iter().chain([("avx512", has, count)]).collect::<Vec<_>>(),
                 count_stops.into_iter().chain([("avx512", has, count)]).collect::<Vec<_>>(),
-                encodes.into_iter().chain([("avx512", has, (|src, escapes, out| feature_call!(encode_avx512(src, escapes, out))) as Encode)]).collect::<Vec<_>>(),
+                encodes.into_iter().chain([("avx512", has, (|src, escapes, room| {
+                    let fits = fits(src, escapes, room);
+                    feature_call!(encode_avx512(src, escapes, room, fits))
+                }) as Encode)]).collect::<Vec<_>>(),
                 validates.into_iter().chain([("avx512", has, (|bytes| feature_call!(validate_avx512(bytes))) as Validate)]).collect::<Vec<_>>(),
             )
         };
@@ -132,7 +150,7 @@ pub(crate) fn variants() -> Variants {
 }
 
 /// The short escapings of every level, each with whether the CPU runs it, given that for SSSE3 and AVX2: into a buffer,
-/// and into a new string, which needs an allocator.
+/// and into a new vector, which needs an allocator.
 fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShort)> {
     let all: Vec<(&str, bool, EncodeShort)> = Vec::from([
         (
@@ -149,7 +167,7 @@ fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShor
                             src,
                             stops,
                             spelling,
-                            out.first_chunk_mut()?
+                            Room::of(out).slot()?
                         )))
                     },
                 )
@@ -166,7 +184,7 @@ fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShor
                         src,
                         stops,
                         spelling,
-                        out.first_chunk_mut()?
+                        Room::of(out).slot()?
                     )))
                 },
             )
@@ -180,13 +198,13 @@ fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShor
                 "ssse3_text",
                 ssse3,
                 (|src, escapes, out| {
-                    let text: EscapeToString = |src, stops, _, spelling| WithSsse3.escape_to_string(src, stops, spelling);
-                    spelled_string(src, escapes, out, |src, ascii, high| WithSsse3.stops_small(src, ascii, high), text)
+                    let vector: EscapeToVec = |src, stops, _, spelling| WithSsse3.escape_to_vec(src, stops, spelling);
+                    spelled_vector(src, escapes, out, |src, ascii, high| WithSsse3.stops_small(src, ascii, high), vector)
                 }) as EncodeShort,
             ),
             ("avx2_text", avx2, |src, escapes, out| {
-                let text: EscapeToString = |src, stops, _, spelling| WithAvx2.escape_to_string(src, stops, spelling);
-                spelled_string(src, escapes, out, |src, ascii, high| WithAvx2.stops_small(src, ascii, high), text)
+                let vector: EscapeToVec = |src, stops, _, spelling| WithAvx2.escape_to_vec(src, stops, spelling);
+                spelled_vector(src, escapes, out, |src, ascii, high| WithAvx2.stops_small(src, ascii, high), vector)
             }),
         ]),
     ]
@@ -200,7 +218,7 @@ fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShor
                     escapes,
                     out,
                     |src, ascii, high| feature_call!(stops_small_avx512(src, ascii, high)),
-                    |src, stops, _, spelling, out| Some(feature_call!(escape_small_avx512(src, stops, spelling, out))),
+                    |src, stops, _, spelling, out| Some(feature_call!(escape_small_avx512::<{ room_for(4) }>(src, stops, spelling, Room::of(out).slot()?))),
                 )
             }) as EncodeShort)]),
         ]
@@ -214,7 +232,12 @@ fn encode_shorts(ssse3: bool, avx2: bool) -> Vec<(&'static str, bool, EncodeShor
 type Answer<'a> = Result<Cow<'a, [u8]>, Error>;
 
 /// The input of `finish` decoded in mode `M` with SSSE3, whatever its length.
-fn decode_with_ssse3<M: Mode, F: Stored>(finish: F) -> F::Answer {
+///
+/// # Safety
+///
+/// The CPU runs SSSE3.
+#[expect(unsafe_code, reason = "a level that the CPU may lack")]
+unsafe fn decode_with_ssse3<M: Mode, F: Stored>(finish: F) -> F::Answer {
     if finish.src().len() < SMALL {
         WithSsse3.decode_small::<M, F>(finish)
     } else {
@@ -223,7 +246,12 @@ fn decode_with_ssse3<M: Mode, F: Stored>(finish: F) -> F::Answer {
 }
 
 /// The input of `finish` decoded in mode `M` with AVX2, whatever its length.
-fn decode_with_avx2<M: Mode, F: Stored>(finish: F) -> F::Answer {
+///
+/// # Safety
+///
+/// The CPU runs AVX2 and POPCNT.
+#[expect(unsafe_code, reason = "a level that the CPU may lack")]
+unsafe fn decode_with_avx2<M: Mode, F: Stored>(finish: F) -> F::Answer {
     if finish.src().len() < SMALL {
         WithAvx2.decode_small::<M, F>(finish)
     } else {
@@ -249,13 +277,13 @@ pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
         (
             "sse2_into",
             true,
-            (|src, out| into_slices::<M>(src, |slice| decode_with_sse2::<M, _>(Slice::new(src, slice)), out)) as Decode,
+            (|src, out| into_slices::<M>(src, |slice| decode_with_sse2::<M, _>(Slice::new(src, Room::of(slice))), out)) as Decode,
         ),
         ("ssse3_into", ssse3, |src, out| {
-            into_slices::<M>(src, |slice| decode_with_ssse3::<M, _>(Slice::new(src, slice)), out)
+            into_slices::<M>(src, |slice| feature_call!(decode_with_ssse3::<M, _>(Slice::new(src, Room::of(slice)))), out)
         }),
         ("avx2_into", avx2, |src, out| {
-            into_slices::<M>(src, |slice| decode_with_avx2::<M, _>(Slice::new(src, slice)), out)
+            into_slices::<M>(src, |slice| feature_call!(decode_with_avx2::<M, _>(Slice::new(src, Room::of(slice)))), out)
         }),
     ]);
     #[cfg(feature = "alloc")]
@@ -268,10 +296,10 @@ pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
                 (|src, out| whole(decode_with_sse2::<M, Whole<'_, Answer<'_>>>(Whole::new(src)), out)) as Decode,
             ),
             ("ssse3_whole", ssse3, |src, out| {
-                whole(decode_with_ssse3::<M, Whole<'_, Answer<'_>>>(Whole::new(src)), out)
+                whole(feature_call!(decode_with_ssse3::<M, Whole<'_, Answer<'_>>>(Whole::new(src))), out)
             }),
             ("avx2_whole", avx2, |src, out| {
-                whole(decode_with_avx2::<M, Whole<'_, Answer<'_>>>(Whole::new(src)), out)
+                whole(feature_call!(decode_with_avx2::<M, Whole<'_, Answer<'_>>>(Whole::new(src))), out)
             }),
         ]),
     ]
@@ -280,7 +308,7 @@ pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
         let decodes = [
             decodes,
             Vec::from([("avx512", avx512(), (|src, out| {
-                into_slices::<M>(src, |slice| feature_call!(decode_avx512::<M>(src, slice)), out)
+                into_slices::<M>(src, |slice| feature_call!(decode_avx512::<M>(src, &mut Room::of(slice))), out)
             }) as Decode)]),
         ]
         .concat();

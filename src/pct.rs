@@ -24,7 +24,7 @@ use crate::{
     ErrorKind,
     Set,
     hex,
-    scan::{self, NoRoom, mode::Valid},
+    scan::{self, NoRoom, Room, mode::Valid},
     utf8::char_at,
 };
 #[cfg(feature = "alloc")]
@@ -310,7 +310,7 @@ impl Pct {
     /// unspecified.
     pub fn decode_to_slice(&self, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
         // Escapes that were validated have no fault, so the slice being short is all that can go wrong.
-        match scan::decode_into::<Valid>(self.as_bytes(), out) {
+        match scan::decode_into::<Valid>(self.as_bytes(), Room::of(out)) {
             Ok(Ok(len)) => Ok(len),
             Ok(Err(_)) | Err(NoRoom) => Err(BufferTooSmall::new(self.decoded_len())),
         }

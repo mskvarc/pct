@@ -7,18 +7,22 @@ use crate::{
     Space,
     encoder::output::Counter,
     hex,
-    scan::{self, AsciiBits, Escapes, HighBytes, NoRoom, ScanClass, SliceSink, Spelling, copy_into},
+    scan::{self, AsciiBits, Escapes, HighBytes, NoRoom, Room, ScanClass, SliceSink, Spelling, copy_into},
     utf8::char_at,
 };
 #[cfg(feature = "alloc")]
-use alloc::{borrow::Cow, string::String};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{
     convert::Infallible,
     fmt::{self, Write},
     iter::FusedIterator,
-    mem,
+    mem::{self, MaybeUninit},
     str,
 };
+
+mod short;
+
+use short::Short;
 
 /// What an [`Encoded`] reads.
 #[derive(Clone, Copy, Debug)]
@@ -63,13 +67,14 @@ impl<'a> Input<'a> {
 ///
 /// As an iterator it yields the pieces of the output in order: runs of characters that stay, borrowed from the input,
 /// and escapes, borrowed from a static table. As [`Display`](fmt::Display) it writes the output in batches of up to
-/// 256 bytes, so a stretch of short runs and escapes costs one write per batch. Every method answers for the rest of
+/// 1024 bytes, so a stretch of short runs and escapes costs one write per batch. Every method answers for the rest of
 /// the output, after the pieces the iterator has given.
 #[derive(Clone, Debug)]
 pub struct Encoded<'a> {
     /// What is encoded.
     input: Input<'a>,
-    /// Where the next piece starts.
+    /// Where the next piece starts. In text that is inside a character only after a byte of it was escaped, which gives
+    /// a piece for each byte. A class that passes non-ASCII bytes escapes none, so under such a class the rest is text.
     position: usize,
     /// How to encode.
     encoder: Encoder,
@@ -79,17 +84,8 @@ pub struct Encoded<'a> {
 enum Scanned<'a> {
     /// Nothing to escape: the rest as it is.
     Plain(&'a str),
-    /// Input shorter than [`scan::SMALL`] bytes that is escaped whole, with what its scan found.
-    Short {
-        /// The input.
-        rest: &'a [u8],
-        /// What [`scan::stops_small`] gave for it, not 0.
-        stops: u64,
-        /// The ASCII bytes that stay.
-        ascii: AsciiBits,
-        /// How to escape the others.
-        spelling: Spelling,
-    },
+    /// Input shorter than [`scan::SMALL`] bytes that is escaped whole.
+    Short(Short<'a>),
 }
 
 #[cfg(feature = "alloc")]
@@ -100,7 +96,7 @@ impl<'a> Scanned<'a> {
     fn into_cow(self) -> Cow<'a, str> {
         match self {
             Scanned::Plain(all) => Cow::Borrowed(all),
-            Scanned::Short { rest, stops, ascii, spelling } => Cow::Owned(scan::escape_to_string(rest, stops, ascii, spelling)),
+            Scanned::Short(short) => Cow::Owned(short.into_string()),
         }
     }
 
@@ -109,7 +105,7 @@ impl<'a> Scanned<'a> {
     fn into_string(self) -> String {
         match self {
             Scanned::Plain(all) => String::from(all),
-            Scanned::Short { rest, stops, ascii, spelling } => scan::escape_to_string(rest, stops, ascii, spelling),
+            Scanned::Short(short) => short.into_string(),
         }
     }
 }
@@ -122,43 +118,8 @@ impl Scanned<'_> {
         match self {
             Scanned::Plain("") => Ok(()),
             Scanned::Plain(all) => sink.text(all),
-            Scanned::Short { rest, stops, ascii, spelling } => put_escaped(sink, rest, stops, ascii, spelling),
+            Scanned::Short(short) => short.put(sink),
         }
-    }
-}
-
-/// Escapes `rest`, shorter than [`scan::SMALL`] bytes, of which [`scan::stops_small`] gave `stops`, as `ascii` and
-/// `spelling` say, and writes the output to `sink`, out of line, so that text without an escape keeps its caller small.
-#[inline(never)]
-fn put_escaped<S: Sink>(sink: &mut S, rest: &[u8], stops: u64, ascii: AsciiBits, spelling: Spelling) -> Result<(), S::Full> {
-    scan::by_sixteens!(rest.len(), |N| put_sixteens::<S, N, { scan::room_for(N) }>(sink, rest, stops, ascii, spelling))
-}
-
-/// [`put_escaped`] of input that fills `N` sixteens: into the sink itself when it is a slice with the `ROOM` for all
-/// that a kernel stores, and otherwise through a buffer of that size in one piece.
-#[inline]
-fn put_sixteens<S: Sink, const N: usize, const ROOM: usize>(
-    sink: &mut S,
-    rest: &[u8],
-    stops: u64,
-    ascii: AsciiBits,
-    spelling: Spelling,
-) -> Result<(), S::Full> {
-    if S::DIRECT
-        && let Some(room) = sink.room().first_chunk_mut::<ROOM>()
-    {
-        let len = scan::escape_small::<N, ROOM>(rest, stops, ascii, spelling, room);
-        sink.advance(len);
-        return Ok(());
-    }
-    let mut out = [0u8; ROOM];
-    let len = scan::escape_small::<N, ROOM>(rest, stops, ascii, spelling, &mut out);
-    let output = out.get(..len).unwrap_or_default();
-    // The output of a class that stops at every non-ASCII byte is ASCII, as a batch of it is (`Batched::new`).
-    if spelling.high == HighBytes::Stop {
-        sink.put_ascii(output)
-    } else {
-        sink.put(output)
     }
 }
 
@@ -212,7 +173,13 @@ impl<'a> Encoded<'a> {
             Ok(scanned) => scanned.into_cow(),
             // Put together again only here: an `Encoded` whose address goes to a call is stored whole before the first
             // byte is looked at.
-            Err(run) => Encoded { input, position, encoder }.cow_escaped(run),
+            Err(run) => {
+                let encoded = Encoded { input, position, encoder };
+                #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+                // SAFETY: the scan of this very rest gave `run`.
+                let output = unsafe { encoded.cow_escaped(run) };
+                output
+            }
         }
     }
 
@@ -241,7 +208,12 @@ impl<'a> Encoded<'a> {
         }
         match Encoded::scan_rest(self.input, self.position, &self.encoder) {
             Ok(scanned) => scanned.into_string(),
-            Err(run) => self.clone().cow_escaped(run).into_owned(),
+            Err(run) => {
+                #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+                // SAFETY: the scan of this very rest gave `run`.
+                let output = unsafe { self.clone().cow_escaped(run) };
+                output.into_owned()
+            }
         }
     }
 
@@ -260,7 +232,7 @@ impl<'a> Encoded<'a> {
     #[inline(always)]
     pub fn encoded_len(&self) -> usize {
         match self.escapes() {
-            Some(escapes) => self.counted_len(&escapes),
+            Some(escapes) => escapes.output_len(self.input.bytes().get(self.position..).unwrap_or_default()),
             None => self.len_one_by_one(),
         }
     }
@@ -296,7 +268,7 @@ impl<'a> Encoded<'a> {
     pub fn encode_to_slice(&self, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
         // Inlined up to the first byte that does not stay, as `into_cow` is, so that a constant encoder's class is a
         // constant at the call site.
-        match self.write_to_slice(out) {
+        match self.write_to_slice(Room::of(out)) {
             Some(len) => Ok(len),
             // A copy for the reason `write_pieces` gives.
             None => Err(self.clone().too_small()),
@@ -312,9 +284,14 @@ impl<'a> Encoded<'a> {
 
     /// [`into_cow`](Encoded::into_cow) once the class scan has stopped `run` bytes in, before the end: at an escape to
     /// write, or at a byte that the encoder's own rules may still keep.
+    ///
+    /// # Safety
+    ///
+    /// The first `run` bytes of the rest stay as they are under the class of the input and the encoder.
     #[cfg(feature = "alloc")]
+    #[expect(unsafe_code, reason = "the output goes to strings without a check")]
     #[inline(never)]
-    fn cow_escaped(&self, run: usize) -> Cow<'a, str> {
+    unsafe fn cow_escaped(&self, run: usize) -> Cow<'a, str> {
         let Encoded { input, position, ref encoder } = *self;
         let escapes = self.escapes();
         if escapes.is_none() {
@@ -325,10 +302,9 @@ impl<'a> Encoded<'a> {
                 return Cow::Borrowed(all);
             }
         }
-        // An empty string allocates at its first write, which is the whole output when it fits one batch, and so gets
-        // the exact length.
         let mut out = String::new();
-        let Ok(()) = self.write_rest(&mut out, escapes.as_ref(), run);
+        // SAFETY: the escaping is that of this very rest, and the caller's promise about `run` is the same.
+        let Ok(()) = unsafe { self.write_rest(&mut out, escapes.as_ref(), run) };
         Cow::Owned(out)
     }
 
@@ -347,9 +323,13 @@ impl<'a> Encoded<'a> {
             return None;
         }
         let (ascii, spelling) = Encoded::by_byte(input, encoder);
-        match scan::stops_small(rest, ascii, spelling.high) {
-            0 => input.piece(position, bytes.len()).map(Scanned::Plain),
-            stops => Some(Scanned::Short { rest, stops, ascii, spelling }),
+        #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+        // SAFETY: `by_byte` keeps non-ASCII bytes for text alone, by a class that passes them, and then the rest is
+        // text, as said at the field `position`.
+        let short = unsafe { Short::scan(rest, ascii, spelling) };
+        match short {
+            Some(short) => Some(Scanned::Short(short)),
+            None => input.piece(position, bytes.len()).map(Scanned::Plain),
         }
     }
 
@@ -370,9 +350,12 @@ impl<'a> Encoded<'a> {
         if rest.len() < scan::SMALL
             && let Some((ascii, spelling)) = Encoded::short_escaping(input, position, encoder)
         {
-            let stops = scan::stops_small(rest, ascii, spelling.high);
-            if stops != 0 {
-                return Ok(Scanned::Short { rest, stops, ascii, spelling });
+            #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+            // SAFETY: `short_escaping` keeps non-ASCII bytes for text alone, by a class that passes them, and then the
+            // rest is text, as said at the field `position`.
+            let short = unsafe { Short::scan(rest, ascii, spelling) };
+            if let Some(short) = short {
+                return Ok(Scanned::Short(short));
             }
         }
         Err(run)
@@ -430,22 +413,6 @@ impl<'a> Encoded<'a> {
             return false;
         }
         !(matches!(input, Input::Text(_)) && encoder.set().decides_per_char() && !rest.is_ascii())
-    }
-
-    /// The length of the rest of the output under `escapes`: three bytes for each byte escaped, one for each byte copied
-    /// and for a space written as `+`, which is counted with the bytes copied, in the same pass. Inlined with
-    /// [`encoded_len`](Encoded::encoded_len), so that the count of short input takes a constant encoder's class in
-    /// registers.
-    #[expect(clippy::inline_always, reason = "see above")]
-    #[inline(always)]
-    fn counted_len(&self, escapes: &Escapes) -> usize {
-        let rest = self.input.bytes().get(self.position..).unwrap_or_default();
-        let class = if escapes.spelling().plus {
-            escapes.class().with_byte(b' ')
-        } else {
-            *escapes.class()
-        };
-        rest.len().saturating_add(scan::count_stops(rest, &class).saturating_mul(2))
     }
 
     /// The length of the run at the start of `rest` that stays as it is, by the class `scan`.
@@ -506,91 +473,86 @@ impl<'a> Encoded<'a> {
             Ok(scanned) => scanned.put(sink),
             // A copy, made only here: an `Encoded` whose address goes to a call is stored whole before the first byte is
             // looked at.
-            Err(run) => self.clone().write_escaped_from(sink, run),
+            Err(run) => {
+                #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+                // SAFETY: the scan of this very rest gave `run`.
+                unsafe {
+                    self.clone().write_escaped_from(sink, run)
+                }
+            }
         }
     }
 
     /// [`write_pieces`](Encoded::write_pieces) once the class scan has stopped `run` bytes in, before the end.
+    ///
+    /// # Safety
+    ///
+    /// The first `run` bytes of the rest stay as they are under the class of the input and the encoder.
+    #[expect(unsafe_code, reason = "the output goes to strings without a check")]
     #[inline(never)]
-    fn write_escaped_from<S: Sink>(&self, sink: &mut S, run: usize) -> Result<(), S::Full> {
-        self.write_rest(sink, self.escapes().as_ref(), run)
+    unsafe fn write_escaped_from<S: Sink>(&self, sink: &mut S, run: usize) -> Result<(), S::Full> {
+        // SAFETY: the escaping is that of this very rest, and the caller's promise about `run` is the same.
+        unsafe { self.write_rest(sink, self.escapes().as_ref(), run) }
     }
 
     /// Writes the rest of the output to `sink`, `run` bytes of it known to stay as they are: by the scanners when
     /// `escapes` says how, a run or an escape at a time otherwise.
     ///
-    /// A sink that is a slice with room for a step of the kernel takes the output in place, and the end of it, where
-    /// the kernel stops for want of room, a step at a time through a small buffer, which the slice takes or refuses
-    /// whole, so that a slice too short fails as it would piece by piece. Any other sink takes the output in batches.
-    fn write_rest<S: Sink>(&self, sink: &mut S, escapes: Option<&Escapes>, run: usize) -> Result<(), S::Full> {
+    /// A sink that keeps the output in memory of its own takes it there. Any other takes it in batches.
+    ///
+    /// # Safety
+    ///
+    /// `escapes` is what [`escapes`](Encoded::escapes) gives, and the first `run` bytes of the rest stay as they are
+    /// under its class.
+    #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+    unsafe fn write_rest<S: Sink>(&self, sink: &mut S, escapes: Option<&Escapes>, run: usize) -> Result<(), S::Full> {
         let Some(escapes) = escapes else {
             return self.write_one_by_one(sink);
         };
-        if S::DIRECT && sink.room().len() >= 64 {
-            let at = self.escape_into(sink, escapes, self.position, run)?;
-            return self.write_steps(sink, escapes, at);
+        let rest = self.input.bytes().get(self.position..).unwrap_or_default();
+        // SAFETY: `escapes` keeps non-ASCII bytes for text alone, by a class that passes them, and then the rest is
+        // text, as said at the field `position`. The caller says that the first `run` bytes stay.
+        match unsafe { sink.escaped(rest, run, escapes) } {
+            Some(done) => done,
+            None => self.write_batches(sink, escapes, run),
         }
-        let mut batched = Batched::new(sink, escapes.class().high() == HighBytes::Stop);
-        let at = self.escape_into(&mut batched, escapes, self.position, run)?;
-        // A batch makes room by writing what it gathered, and an empty batch has room for any step of the kernel.
-        debug_assert_eq!(at, self.input.bytes().len(), "a batch stopped the escaping before the end of the input");
-        batched.finish()
     }
 
-    /// Writes the output from `at` to `sink` a step of the kernel at a time, each through a small buffer that the sink
-    /// takes or refuses whole: the end of a slice, too short for the kernel to write into.
-    fn write_steps<S: Sink>(&self, sink: &mut S, escapes: &Escapes, mut at: usize) -> Result<(), S::Full> {
+    /// Writes the rest of the output to `sink`, `run` bytes of it known to stay as they are, in batches of whole
+    /// characters.
+    fn write_batches<S: Sink>(&self, sink: &mut S, escapes: &Escapes, run: usize) -> Result<(), S::Full> {
+        let mut at = self.position;
+        // A run that would fill a batch goes to the sink as it is.
+        if run >= BATCH
+            && let Some(piece) = self.input.piece(at, at + run)
+        {
+            sink.text(piece)?;
+            at += run;
+        }
+        let mut batch = [MaybeUninit::uninit(); BATCH];
         while let Some(rest) = self.input.bytes().get(at..).filter(|rest| !rest.is_empty()) {
-            let mut small = [0u8; 64];
-            let (read, written) = scan::encode(rest, escapes, &mut small);
+            let (read, written) = scan::encode(rest, escapes, &mut Room::buffer(&mut batch));
+            // The kernel copies the bytes of a character that are past a step, which go again with the rest of it.
             let cut = self.cut_char(at + read, escapes.class());
-            // 64 bytes are room for any step of the kernel, so every step reads a whole character.
-            debug_assert!(read > cut, "a step of the kernel into 64 bytes of room read no whole character at {at}");
+            debug_assert!(read > cut, "a step of the kernel into an empty batch read no whole character at {at}");
             if read <= cut {
                 break;
             }
-            sink.put(small.get(..written - cut).unwrap_or_default())?;
+            #[expect(unsafe_code, reason = "the escaping says how many bytes it wrote")]
+            // SAFETY: the escaping wrote the first `written` bytes of the batch.
+            let output = unsafe { scan::written(&batch, written - cut) };
+            if escapes.class().high() == HighBytes::Stop {
+                #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+                // SAFETY: the escaping has escaped every byte that the class stops at, all non-ASCII ones among them,
+                // so its output is ASCII.
+                let put = unsafe { sink.put_ascii(output) };
+                put?;
+            } else {
+                sink.put(output)?;
+            }
             at += read - cut;
         }
         Ok(())
-    }
-
-    /// Writes the output from `at` by the scanners into the room of `sink`, `run` bytes of it known to stay as they are,
-    /// and returns where it stopped: the end of the input, or where `sink` had no room left to make.
-    ///
-    /// A run of sixteen bytes or more, or one that ends the input, is copied, and anything else goes through the
-    /// escaping kernel. The kernel goes on past short runs and stops at a long one, whose length the class scan then
-    /// finds, so a caller that knows no run passes 0.
-    fn escape_into<S: Sink>(&self, sink: &mut S, escapes: &Escapes, mut at: usize, mut run: usize) -> Result<usize, S::Full> {
-        let bytes = self.input.bytes();
-        let class = escapes.class();
-        loop {
-            if run >= 16 || run > 0 && at + run == bytes.len() {
-                if let Some(piece) = self.input.piece(at, at + run) {
-                    sink.text(piece)?;
-                }
-                at += run;
-            }
-            let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) else {
-                return Ok(at);
-            };
-            let (read, written) = scan::encode(rest, escapes, sink.room());
-            // The kernel copies the bytes of a character that are past a stop, which go again with the rest of it.
-            let cut = self.cut_char(at + read, class);
-            if read <= cut {
-                if !sink.make_room()? {
-                    return Ok(at);
-                }
-                run = 0;
-                continue;
-            }
-            sink.advance(written - cut);
-            at += read - cut;
-            run = match bytes.get(at..) {
-                Some(rest) if !rest.is_empty() => scan::find_stop(rest, class),
-                Some(_) | None => 0,
-            };
-        }
     }
 
     /// How many bytes before `end` begin a character that continues past it. Only a class that passes non-ASCII bytes
@@ -607,7 +569,7 @@ impl<'a> Encoded<'a> {
     /// Writes the rest of the output a run or an escape at a time, through a batch, for the encoders the scanners
     /// cannot escape for.
     fn write_one_by_one<S: Sink>(&self, sink: &mut S) -> Result<(), S::Full> {
-        let mut batched = Batched::new(sink, false);
+        let mut batched = Batched::new(sink);
         let bytes = self.input.bytes();
         let scan = self.input.class(&self.encoder);
         let mut at = self.position;
@@ -625,14 +587,14 @@ impl<'a> Encoded<'a> {
             }
             at += escaped;
         }
-        batched.finish()
+        batched.flush()
     }
 
     /// Writes the rest of the output into `out` and returns its length, or `None` when it does not fit.
     #[expect(clippy::inline_always, reason = "inlined with `encode_to_slice`, as `write_pieces` is")]
     #[inline(always)]
-    pub(crate) fn write_to_slice(&self, out: &mut [u8]) -> Option<usize> {
-        let mut sink = SliceSink::new(out);
+    pub(crate) fn write_to_slice(&self, out: Room<'_>) -> Option<usize> {
+        let mut sink = SliceSink::over(out);
         self.write_pieces(&mut sink).ok()?;
         Some(sink.len())
     }
@@ -698,25 +660,32 @@ trait Sink {
     /// Why output was not taken.
     type Full;
 
-    /// Whether the output may go into the sink in place, the kernel writing into its [`room`](Sink::room), rather than
-    /// through a [`Batched`]: a caller's slice, whose room is the rest of it.
-    const DIRECT: bool = false;
-
-    /// The bytes after the output so far, which a direct sink lets the kernel fill; [`advance`](Sink::advance) then
-    /// counts what was written there.
-    fn room(&mut self) -> &mut [u8] {
-        &mut []
+    /// The bytes after the output so far where a kernel may write more of it, none for a sink that takes text alone;
+    /// [`advance`](Sink::advance) then counts what was written there.
+    fn room(&mut self) -> Room<'_> {
+        Room::buffer(&mut [])
     }
 
-    /// Counts `len` bytes written into the room as output.
-    fn advance(&mut self, len: usize) {
+    /// Counts the first `len` bytes of the room as output.
+    ///
+    /// # Safety
+    ///
+    /// They were written, and they are UTF-8.
+    #[expect(unsafe_code, reason = "a kernel says how many bytes it wrote")]
+    unsafe fn advance(&mut self, len: usize) {
         let _ = len;
     }
 
-    /// Makes room after a step of the kernel that wrote nothing for want of it, and says whether there is more; a sink
-    /// whose room is all it has makes none.
-    fn make_room(&mut self) -> Result<bool, Self::Full> {
-        Ok(false)
+    /// Takes the output of `rest` by `escapes`, of which the first `run` bytes are known to stay as they are, in memory
+    /// of its own, or gives `None` as a sink that has none.
+    ///
+    /// # Safety
+    ///
+    /// `rest` is UTF-8, or `escapes` escapes every non-ASCII byte, and its class passes the first `run` bytes.
+    #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+    unsafe fn escaped(&mut self, rest: &[u8], run: usize, escapes: &Escapes) -> Option<Result<(), Self::Full>> {
+        let _ = (rest, run, escapes);
+        None
     }
 
     /// Appends a run of the input that stays as it is.
@@ -726,8 +695,39 @@ trait Sink {
     fn put(&mut self, bytes: &[u8]) -> Result<(), Self::Full>;
 
     /// Appends gathered output that is ASCII alone.
-    fn put_ascii(&mut self, bytes: &[u8]) -> Result<(), Self::Full> {
+    ///
+    /// # Safety
+    ///
+    /// Every byte is ASCII.
+    #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+    unsafe fn put_ascii(&mut self, bytes: &[u8]) -> Result<(), Self::Full> {
         self.put(bytes)
+    }
+}
+
+/// The octets of `text`, to which an escaping appends its output.
+///
+/// # Safety
+///
+/// What is appended to them is UTF-8, and nothing else changes.
+#[cfg(feature = "alloc")]
+#[inline]
+#[expect(unsafe_code, reason = "output that is known to be UTF-8 goes to a string without a check")]
+const unsafe fn octets_of(text: &mut String) -> &mut Vec<u8> {
+    // SAFETY: the caller appends UTF-8 to a string, which stays UTF-8.
+    unsafe { text.as_mut_vec() }
+}
+
+/// Appends `text` to `out` by a few words where it is short and there is room, since `push_str` calls `memcpy` whatever
+/// the length. Out of line, as that call would be.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn append(out: &mut String, text: &str) {
+    match Sink::room(out).copy(0, text.as_bytes()) {
+        #[expect(unsafe_code, reason = "bytes copied past the length of a string")]
+        // SAFETY: this text, which is UTF-8, was copied to the start of the room.
+        Some(len) => unsafe { Sink::advance(out, len) },
+        None => out.push_str(text),
     }
 }
 
@@ -735,8 +735,46 @@ trait Sink {
 impl Sink for String {
     type Full = Infallible;
 
+    #[inline]
+    fn room(&mut self) -> Room<'_> {
+        #[expect(unsafe_code, reason = "a kernel writes to the spare capacity of a string")]
+        // SAFETY: nothing is appended here. A `Room` writes past the length alone, and `advance` counts what is there.
+        let octets = unsafe { octets_of(self) };
+        Room::spare(octets)
+    }
+
+    #[inline]
+    #[expect(unsafe_code, reason = "a kernel says how many bytes it wrote")]
+    unsafe fn advance(&mut self, len: usize) {
+        // SAFETY: the caller says that they are UTF-8.
+        let octets = unsafe { octets_of(self) };
+        debug_assert!(len <= octets.capacity() - octets.len(), "a room of fewer than {len} bytes was filled");
+        // SAFETY: they lie in the room, which is the spare capacity, and were written there.
+        unsafe {
+            octets.set_len(octets.len() + len);
+        }
+    }
+
+    #[expect(unsafe_code, reason = "a kernel writes to the spare capacity of a string")]
+    unsafe fn escaped(&mut self, rest: &[u8], run: usize, escapes: &Escapes) -> Option<Result<(), Infallible>> {
+        // SAFETY: the whole output of `rest` is appended. Escapes and `+` are ASCII, and what stays is ASCII alone, or
+        // it is whole characters: the caller says that `rest` is then UTF-8, of which the class passes every non-ASCII
+        // byte, so nothing comes between the bytes of a character. The backend tests and fuzz targets compare every
+        // byte of every kernel's output with the scalar encoder's.
+        let octets = unsafe { octets_of(self) };
+        let before = octets.len();
+        scan::encode_onto(rest, run, escapes, octets);
+        // What was there before is not looked at again, so that many appends to one string take no longer each.
+        debug_assert!(
+            octets.get(before..).is_some_and(|output| str::from_utf8(output).is_ok()),
+            "the output of an escaping is no text"
+        );
+        Some(Ok(()))
+    }
+
+    #[inline]
     fn text(&mut self, text: &str) -> Result<(), Infallible> {
-        self.push_str(text);
+        append(self, text);
         Ok(())
     }
 
@@ -746,8 +784,10 @@ impl Sink for String {
         Ok(())
     }
 
-    fn put_ascii(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
-        self.push_str(ascii_str(bytes));
+    #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+    unsafe fn put_ascii(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
+        // SAFETY: the caller says that they are ASCII.
+        self.push_str(unsafe { ascii_str(bytes) });
         Ok(())
     }
 }
@@ -755,14 +795,32 @@ impl Sink for String {
 impl Sink for SliceSink<'_> {
     type Full = NoRoom;
 
-    const DIRECT: bool = true;
-
-    fn room(&mut self) -> &mut [u8] {
+    #[inline]
+    fn room(&mut self) -> Room<'_> {
         self.room()
     }
 
-    fn advance(&mut self, len: usize) {
-        self.advance(len);
+    #[inline]
+    #[expect(unsafe_code, reason = "a kernel says how many bytes it wrote")]
+    unsafe fn advance(&mut self, len: usize) {
+        // SAFETY: the caller says that they were written.
+        unsafe {
+            self.advance(len);
+        }
+    }
+
+    #[expect(unsafe_code, reason = "the escaping says how many bytes it wrote")]
+    unsafe fn escaped(&mut self, rest: &[u8], run: usize, escapes: &Escapes) -> Option<Result<(), NoRoom>> {
+        Some(match scan::encode_whole(rest, run, escapes, &mut self.room()) {
+            Some(len) => {
+                // SAFETY: the escaping wrote the first `len` bytes of the room.
+                unsafe {
+                    self.advance(len);
+                }
+                Ok(())
+            }
+            None => Err(NoRoom),
+        })
     }
 
     #[inline]
@@ -790,8 +848,10 @@ impl Sink for fmt::Formatter<'_> {
         put_text(self, bytes)
     }
 
-    fn put_ascii(&mut self, bytes: &[u8]) -> fmt::Result {
-        self.write_str(ascii_str(bytes))
+    #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+    unsafe fn put_ascii(&mut self, bytes: &[u8]) -> fmt::Result {
+        // SAFETY: the caller says that they are ASCII.
+        self.write_str(unsafe { ascii_str(bytes) })
     }
 }
 
@@ -819,19 +879,17 @@ fn put_lossy<W: Write>(out: &mut W, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// `bytes`, which are ASCII alone, as text, without the UTF-8 check: on an encoded URL that check took 11 ns of the
-/// 83 ns of encoding it on an Apple M3 Max (the measurement of 2026-12-20), since the batches it ran on are short.
-fn ascii_str(bytes: &[u8]) -> &str {
-    debug_assert!(bytes.is_ascii(), "a batch of ASCII alone holds {bytes:?}");
-    #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
-    // SAFETY: the callers pass output of a class that stops at every non-ASCII byte, from one of two places: a batch
-    // made for such a class (`Batched::new`), into which only runs that the class passed, escapes and `+` are written,
-    // and the whole output of short input (`put_escaped`), which the short kernels write from the same runs, escapes
-    // and `+`. All are bytes below 0x80, and every sequence of bytes below 0x80 is UTF-8. The vector class tests never
-    // pass a non-ASCII byte for such a class, and the backend tests and fuzz targets compare every byte of every
-    // kernel's output, the short kernels' included, with the scalar encoder's.
-    let text = unsafe { str::from_utf8_unchecked(bytes) };
-    text
+/// `bytes`, which are ASCII alone, as text, without the UTF-8 check, which is a tenth of the time of encoding a short
+/// text.
+///
+/// # Safety
+///
+/// Every byte is ASCII.
+#[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+unsafe fn ascii_str(bytes: &[u8]) -> &str {
+    debug_assert!(bytes.is_ascii(), "output of ASCII alone holds {bytes:?}");
+    // SAFETY: every sequence of ASCII bytes is UTF-8.
+    unsafe { str::from_utf8_unchecked(bytes) }
 }
 
 impl Sink for Counter {
@@ -848,118 +906,45 @@ impl Sink for Counter {
     }
 }
 
-/// A sink that gathers output in a [`Batch`] on its way to `sink`, so that a stretch of short runs and escapes costs one
-/// write to `sink` per batch. The escaping kernel writes into the batch's room.
+/// The bytes of output that the escaping kernel gathers on the stack on their way to a sink that takes text alone.
+const BATCH: usize = 1024;
+
+/// Output gathered on the stack on its way to `sink`, so that a stretch of short runs and escapes costs one write to it
+/// per batch.
 struct Batched<'s, S: Sink> {
-    /// The output gathered so far.
-    batch: Batch,
+    /// Whole characters of output.
+    bytes: [u8; 256],
+    /// How many bytes are filled.
+    len: usize,
     /// Where the batch goes when it is full or done.
     sink: &'s mut S,
 }
 
 impl<'s, S: Sink> Batched<'s, S> {
-    /// An empty batch on its way to `sink`, of ASCII alone when `ascii` says so: a class that stops at every non-ASCII
-    /// byte passes ASCII alone, and escapes and the `+` of a space are ASCII, so the runs it copies and everything the
-    /// escaping kernel writes is.
-    const fn new(sink: &'s mut S, ascii: bool) -> Batched<'s, S> {
-        Batched {
-            batch: Batch::new(ascii),
-            sink,
-        }
-    }
-
-    /// Writes what is gathered to the sink. It takes the batch by reference, as every method does, so that the bytes on
-    /// the stack are never moved.
-    fn finish(&mut self) -> Result<(), S::Full> {
-        self.batch.flush(self.sink)
-    }
-}
-
-impl<S: Sink> Sink for Batched<'_, S> {
-    type Full = S::Full;
-
-    fn room(&mut self) -> &mut [u8] {
-        self.batch.room()
-    }
-
-    fn advance(&mut self, len: usize) {
-        self.batch.fill(len);
-    }
-
-    fn make_room(&mut self) -> Result<bool, S::Full> {
-        if self.batch.is_empty() {
-            return Ok(false);
-        }
-        self.batch.flush(self.sink)?;
-        Ok(true)
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), S::Full> {
-        self.batch.piece(self.sink, text)
-    }
-
-    fn put(&mut self, bytes: &[u8]) -> Result<(), S::Full> {
-        self.batch.flush(self.sink)?;
-        self.sink.put(bytes)
-    }
-}
-
-/// Output gathered on the stack, so that a stretch of short runs and escapes costs one write to the sink per batch,
-/// and a `String` one reservation. The escaping kernel writes into its room.
-struct Batch {
-    /// Whole characters of output.
-    bytes: [u8; 256],
-    /// How many bytes are filled.
-    len: usize,
-    /// Whether every byte that can be gathered is ASCII, so that a sink of text takes the batch without a UTF-8 check.
-    ascii: bool,
-}
-
-impl Batch {
-    /// An empty batch, of ASCII alone when `ascii` says so.
-    const fn new(ascii: bool) -> Batch {
-        Batch {
-            bytes: [0; 256],
-            len: 0,
-            ascii,
-        }
-    }
-
-    /// Whether nothing is gathered.
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The bytes not yet filled.
-    fn room(&mut self) -> &mut [u8] {
-        self.bytes.get_mut(self.len..).unwrap_or_default()
-    }
-
-    /// Counts the first `len` bytes of the room as filled.
-    fn fill(&mut self, len: usize) {
-        self.len = (self.len + len).min(self.bytes.len());
+    /// An empty batch on its way to `sink`.
+    const fn new(sink: &'s mut S) -> Batched<'s, S> {
+        Batched { bytes: [0; 256], len: 0, sink }
     }
 
     /// Adds `piece`: to the batch, after writing what was gathered when it does not fit beside it, or straight to the
     /// sink when it is longer than half a batch.
-    fn piece<S: Sink>(&mut self, sink: &mut S, piece: &str) -> Result<(), S::Full> {
+    fn text(&mut self, piece: &str) -> Result<(), S::Full> {
         if piece.len() > self.bytes.len() / 2 {
-            self.flush(sink)?;
-            return sink.text(piece);
+            self.flush()?;
+            return self.sink.text(piece);
         }
         if piece.len() > self.bytes.len() - self.len {
-            self.flush(sink)?;
+            self.flush()?;
         }
         self.len = copy_into(&mut self.bytes, self.len, piece.as_bytes());
         Ok(())
     }
 
     /// Writes what was gathered and empties the batch.
-    fn flush<S: Sink>(&mut self, sink: &mut S) -> Result<(), S::Full> {
+    fn flush(&mut self) -> Result<(), S::Full> {
         let len = mem::replace(&mut self.len, 0);
         match self.bytes.get(..len) {
-            Some(gathered) if !gathered.is_empty() && self.ascii => sink.put_ascii(gathered),
-            Some(gathered) if !gathered.is_empty() => sink.put(gathered),
+            Some(gathered) if !gathered.is_empty() => self.sink.put(gathered),
             Some(_) | None => Ok(()),
         }
     }
@@ -969,7 +954,7 @@ impl Batch {
 #[cfg(feature = "alloc")]
 mod tests {
     use crate::{HexCase, NonAscii, Percent, Space, rfc3986, whatwg};
-    use std::{borrow::Cow, format};
+    use std::{borrow::Cow, format, string::String, vec};
 
     #[test]
     fn kept_escapes_are_borrowed_with_the_text_around_them() {
@@ -977,6 +962,52 @@ mod tests {
         assert!(matches!(encoder.encode("a%41b").into_cow(), Cow::Borrowed("a%41b")));
         assert_eq!(encoder.encode("a%4 %41").into_cow(), "a%254%20%41");
         assert_eq!(encoder.encode_bytes(b"%41\xFF").to_string(), "%41%FF");
+    }
+
+    #[test]
+    fn the_rest_after_a_piece_inside_a_character_is_escaped() {
+        // Under Miri the texts are the empty one and one of 71 bytes, longer than a step of any kernel.
+        let (repeats, len_step, skips) = if cfg!(miri) { (3, 71, 6) } else { (5, 1, 12) };
+        let base = "é€\u{E000}𐍈a é€b%41é%".repeat(repeats);
+        for non_ascii in [NonAscii::Escape, NonAscii::Keep, NonAscii::Ucschar, NonAscii::UcscharOrPrivate] {
+            for percent in [Percent::Escape, Percent::Keep, Percent::KeepEscapes] {
+                let encoder = rfc3986::UNRESERVED.with_non_ascii(non_ascii).encoder().with_percent(percent);
+                for text in (0..=base.len()).step_by(len_step).filter_map(|len| base.get(..len)) {
+                    for skip in (0..skips).step_by(if cfg!(miri) { 5 } else { 1 }) {
+                        let mut rest = encoder.with_space(if skip % 2 == 0 { Space::FromSet } else { Space::Plus }).encode(text);
+                        rest.by_ref().take(skip).for_each(drop);
+                        let expected: String = rest.clone().collect();
+                        assert_eq!(rest.to_string(), expected, "{text:?} after {skip} pieces");
+                        assert_eq!(rest.clone().into_cow(), expected);
+                        assert_eq!(format!("{rest}"), expected);
+                        assert_eq!(rest.encoded_len(), expected.len());
+                        let mut onto = String::from("é");
+                        rest.encode_into(&mut onto);
+                        assert_eq!(onto.strip_prefix("é"), Some(expected.as_str()));
+                        let mut slice = vec![0; expected.len()];
+                        assert_eq!(rest.encode_to_slice(&mut slice).ok(), Some(expected.len()));
+                        assert_eq!(slice, expected.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_string_with_room_for_the_output_stays_where_it_is() {
+        // Lengths below and above that from which a kernel writes past its output.
+        for repeat in [1, 5, 10, 21, 22, 40, 400] {
+            let text = "a b".repeat(repeat);
+            let len = whatwg::COMPONENT.encoded_len(&text);
+            for before in ["", "before"] {
+                let mut out = String::with_capacity(before.len() + len);
+                out.push_str(before);
+                let place = (out.as_ptr(), out.capacity());
+                whatwg::COMPONENT.encode_into(&text, &mut out);
+                assert_eq!((out.as_ptr(), out.capacity()), place, "{} bytes after {before:?}", text.len());
+                assert_eq!(out.strip_prefix(before), Some(whatwg::COMPONENT.encode(&text).collect::<String>().as_str()));
+            }
+        }
     }
 
     #[test]
@@ -1012,9 +1043,9 @@ mod tests {
 
     #[test]
     fn to_string_matches_display_with_one_or_two_bytes_to_escape() {
-        // The short and medium lengths, at which one or two bytes to escape are written around the runs, in every
-        // spelling: hex digits in either case, a space as `+`, non-ASCII bytes escaped or kept, text and octets. Miri
-        // runs the portable backend, which writes no runs around escapes.
+        // One or two bytes to escape at every place of a text that the short kernels take or that is a little longer,
+        // in every spelling: hex digits in either case, a space as `+`, non-ASCII bytes escaped or kept, text and
+        // octets. They are too many texts for Miri.
         if cfg!(miri) {
             return;
         }

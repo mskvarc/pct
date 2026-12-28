@@ -2,16 +2,15 @@
 //! portable backend, the path for inputs too short for a vector, and the tail after the last whole vector.
 
 #[cfg(feature = "alloc")]
-use crate::scan::{
-    owned::{new_short_vector, text_of},
-    room_for,
-};
+use crate::scan::{owned::new_short_vector, room_for};
 use crate::{
     hex,
-    scan::{AsciiBits, Escapes, Filled, Finish, SHORT, SMALL, ScanClass, SliceSink, Spelling, copy_into, mode::Mode},
+    scan::{AsciiBits, Escapes, Filled, Finish, Room, SHORT, SMALL, ScanClass, SliceSink, Slot, Spelling, copy_into, mode::Mode},
 };
 #[cfg(feature = "alloc")]
-use alloc::string::String;
+use alloc::vec::Vec;
+#[cfg(feature = "alloc")]
+use core::mem::MaybeUninit;
 use memchr::{memchr, memchr2};
 
 /// Inputs up to this length are searched inline, sixteen bytes at a time, with no call; longer ones go to `memchr`,
@@ -194,85 +193,76 @@ pub(crate) fn count_stops(hay: &[u8], class: &ScanClass) -> usize {
     hay.iter().filter(|&&byte| !class.passes(byte)).count()
 }
 
-/// Escapes `src` into `out` a byte at a time, as `escapes` says, and returns how many bytes it read and wrote.
+/// Escapes `src` into `room` a byte at a time, as `escapes` says, and returns how many bytes it read and wrote.
 ///
 /// Each byte's output is stored as one four-byte word whose top byte is overwritten by the next, so a byte costs the
-/// same whether it is copied or escaped and `out` needs one byte of room past the output; after eight bytes that all
-/// stayed, the next eight that all stay go as one store. The loop stops when `out` has no room for a word, and after a
-/// sixteen-byte chunk past the first that needed no escape, so that the caller's class scan crosses the run that chunk
-/// starts.
-pub(crate) fn encode(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+/// same whether it is copied or escaped and `room` needs one byte past the output; after eight bytes that all stayed,
+/// the next eight that all stay go as one store. The loop stops when `room` has no place for a word.
+pub(crate) fn encode(src: &[u8], escapes: &Escapes, room: &mut Room<'_>) -> (usize, usize) {
     let class = escapes.class();
     let mut read = 0;
     let mut written = 0;
     // Whether the last eight bytes needed no escape: then the next eight are first tested whole, and stored as one word
     // when they pass, which saves the per-byte work where escapes are sparse and costs nothing where they are dense.
     let mut probe = true;
-    for chunk in src.chunks(16) {
-        let before = written;
-        let (words, tail) = chunk.as_chunks::<8>();
-        for word in words {
-            if probe
-                && word.iter().fold(true, |all, &byte| all & class.passes(byte))
-                && let Some(slot) = out.get_mut(written..).and_then(<[u8]>::first_chunk_mut::<8>)
-            {
-                *slot = *word;
-                written += 8;
-                read += 8;
-                continue;
-            }
-            let (done, wrote) = encode_bytes(word, escapes, out.get_mut(written..).unwrap_or_default());
-            read += done;
-            written += wrote;
-            if done < word.len() {
-                return (read, written);
-            }
-            probe = wrote == word.len();
+    let (words, tail) = src.as_chunks::<8>();
+    for word in words {
+        if probe && word.iter().fold(true, |all, &byte| all & class.passes(byte)) && room.word(written, word) {
+            written += 8;
+            read += 8;
+            continue;
         }
-        let (done, wrote) = encode_bytes(tail, escapes, out.get_mut(written..).unwrap_or_default());
+        let (done, wrote) = encode_bytes(word, escapes, &mut room.past(written));
         read += done;
         written += wrote;
-        if done < tail.len() || read > 16 && written - before == chunk.len() {
-            break;
+        if done < word.len() {
+            return (read, written);
         }
+        probe = wrote == word.len();
     }
-    (read, written)
+    let (done, wrote) = encode_bytes(tail, escapes, &mut room.past(written));
+    (read + done, written + wrote)
 }
 
 /// Escapes the bytes of `src`, shorter than [`SMALL`] bytes, that the class of the ASCII bytes `ascii` does not pass, as
 /// `spelling` says, into `out`, and returns the length of the output: each byte is tested as it is written, in one pass.
-pub(crate) fn escape_small<const ROOM: usize>(src: &[u8], ascii: AsciiBits, spelling: Spelling, out: &mut [u8; ROOM]) -> usize {
-    let (_, written) = encode_bytes(src, &Escapes::from_short(ascii, spelling), out);
+pub(crate) fn escape_small<const ROOM: usize>(src: &[u8], ascii: AsciiBits, spelling: Spelling, mut out: Slot<'_, ROOM>) -> usize {
+    let (_, written) = encode_bytes(src, &Escapes::from_short(ascii, spelling), &mut out.room());
     written
 }
 
-/// [`escape_small`] into a new string, through a buffer whose size the length picks.
+/// [`escape_small`] into a new vector, through a buffer whose size the length picks.
 #[cfg(feature = "alloc")]
-pub(crate) fn escape_to_string(src: &[u8], ascii: AsciiBits, spelling: Spelling) -> String {
-    let output = if src.len() <= 16 {
-        let mut out = [0u8; room_for(1)];
-        let len = escape_small(src, ascii, spelling, &mut out);
-        new_short_vector(&out, len)
+pub(crate) fn escape_to_vec(src: &[u8], ascii: AsciiBits, spelling: Spelling) -> Vec<u8> {
+    if src.len() <= 16 {
+        escape_through::<{ room_for(1) }>(src, ascii, spelling)
     } else {
-        let mut out = [0u8; room_for(4)];
-        let len = escape_small(src, ascii, spelling, &mut out);
-        new_short_vector(&out, len)
-    };
-    text_of(output, spelling.high)
+        escape_through::<{ room_for(4) }>(src, ascii, spelling)
+    }
 }
 
-/// Escapes `src` into `out` a byte at a time, each byte's output stored as one four-byte word, until `out` has no room
-/// for a word; returns how many bytes it read and wrote.
+/// [`escape_to_vec`] through a buffer of `ROOM` bytes.
+#[cfg(feature = "alloc")]
+fn escape_through<const ROOM: usize>(src: &[u8], ascii: AsciiBits, spelling: Spelling) -> Vec<u8> {
+    let mut out = [MaybeUninit::uninit(); ROOM];
+    let len = escape_small(src, ascii, spelling, Slot::of(&mut out));
+    #[expect(unsafe_code, reason = "the escaping says how many bytes it wrote")]
+    // SAFETY: the escaping wrote the first `len` bytes of `out`.
+    let output = unsafe { new_short_vector(&out, len) };
+    output
+}
+
+/// Escapes `src` into `room` a byte at a time, each byte's output stored as one four-byte word, until `room` has no
+/// place for a word; returns how many bytes it read and wrote.
 #[expect(clippy::inline_always, reason = "the byte loop runs inside the word loop of the encoder")]
 #[inline(always)]
-fn encode_bytes(src: &[u8], escapes: &Escapes, out: &mut [u8]) -> (usize, usize) {
+fn encode_bytes(src: &[u8], escapes: &Escapes, room: &mut Room<'_>) -> (usize, usize) {
     let mut written = 0;
     for (read, &byte) in src.iter().enumerate() {
-        let Some(slot) = out.get_mut(written..).and_then(<[u8]>::first_chunk_mut::<4>) else {
-            return (read, written);
-        };
         let word = escapes.word(byte).to_le_bytes();
-        *slot = word;
+        if !room.word(written, &word) {
+            return (read, written);
+        }
         let [.., len] = word;
         written += usize::from(len);
     }
@@ -317,15 +307,15 @@ pub(crate) fn first_change<M: Mode>(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Decodes `src` into `out` as the mode `M` says, by runs between the bytes it stops at. A strict mode checks the whole
-/// of `src` first and writes nothing for input with a fault.
-pub(crate) fn decode<M: Mode>(src: &[u8], out: &mut [u8]) -> Filled {
+/// Decodes `src` into `room` as the mode `M` says, by runs between the bytes it stops at. A strict mode checks the
+/// whole of `src` first and writes nothing for input with a fault.
+pub(crate) fn decode<M: Mode>(src: &[u8], room: &mut Room<'_>) -> Filled {
     if M::STRICT
         && let Err(fault) = validate(src)
     {
         return Ok(Err(fault));
     }
-    let mut out = SliceSink::new(out);
+    let mut out = SliceSink::over(room.past(0));
     let mut at = 0;
     while let Some(rest) = src.get(at..).filter(|rest| !rest.is_empty()) {
         // Escapes are often next to each other, and a search costs more than the first few bytes do one at a time.
