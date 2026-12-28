@@ -10,7 +10,7 @@ use std::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fmt::{self, Debug, Display},
+    fmt::{self, Debug, Display, Write},
     format,
     iter,
     str::FromStr,
@@ -486,7 +486,7 @@ fn a_map_of_many_lists_reads_as_the_pairs_group() {
     let mut below = numbers();
     let mut most = 0;
     for round in 0..if cfg!(miri) { 4 } else { 400 } {
-        // Few names and many, so that some forms are searched alone and others are indexed part of the way.
+        // Few names and many, so that some forms are searched alone and others are chained part of the way.
         let form = form_of(below(120), [0, 4, 30, 60][round % 4], &mut below);
         let mut lists = BTreeMap::<String, Vec<String>>::new();
         for (name, value) in parse(&form) {
@@ -499,6 +499,51 @@ fn a_map_of_many_lists_reads_as_the_pairs_group() {
         most = most.max(lists.len());
     }
     assert!(most > 2 * SEARCHES, "{most}");
+}
+
+#[test]
+fn many_names_that_start_alike_are_told_apart_when_they_are_chained() {
+    // More lists than are searched, whose names have one length and the same first seven bytes, in turns, plain and
+    // with an escape, and names of which the text is the same but not the octets.
+    let mut form = String::new();
+    for value in 0..3 {
+        for name in 0..4 * SEARCHES {
+            let escape = if (name + value) % 3 == 0 { "%2D" } else { "-" };
+            write!(form, "prefix{escape}{name:03}={value}&").unwrap();
+        }
+        form.push_str("%FF=0&%EF%BF%BD=1&a%FE=2&a%FF=3&");
+    }
+    let lists: BTreeMap<String, Vec<u8>> = from_str(&form).unwrap();
+    assert_eq!(lists.len(), 4 * SEARCHES + 2);
+    for (name, values) in lists {
+        let expected: &[u8] = match name.as_str() {
+            "\u{FFFD}" => &[0, 1, 0, 1, 0, 1],
+            "a\u{FFFD}" => &[2, 3, 2, 3, 2, 3],
+            _ => &[0, 1, 2],
+        };
+        assert_eq!(values, expected, "{name:?}");
+    }
+}
+
+#[test]
+fn short_names_are_told_apart_when_they_are_chained() {
+    // Names of up to eight bytes that differ from others of their length in one byte, at every place, plain and with an
+    // escape, and more of them than are searched.
+    let names: Vec<String> = (1..=8)
+        .flat_map(|len: usize| (0..=len).map(move |at| (0..len).map(|n| if n == at { 'b' } else { 'a' }).collect()))
+        .collect();
+    let mut form = String::new();
+    for value in 0..3 {
+        for (n, name) in names.iter().enumerate() {
+            let name = if (n + value) % 3 == 0 { name.replacen('a', "%61", 1) } else { name.clone() };
+            write!(form, "{name}={value}&").unwrap();
+        }
+    }
+    let lists: BTreeMap<String, Vec<u8>> = from_str(&form).unwrap();
+    assert_eq!(lists.len(), names.len());
+    for name in names {
+        assert_eq!(lists.get(&name).map(Vec::as_slice), Some(&[0, 1, 2][..]), "{name}");
+    }
 }
 
 #[test]
