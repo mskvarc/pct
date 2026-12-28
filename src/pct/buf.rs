@@ -8,7 +8,7 @@ use crate::{
     Rejected,
     Set,
     hex,
-    pct::{PercentRule, check_literals, conversions::box_from_valid},
+    pct::{check_literals, conversions::box_from_valid},
     scan,
 };
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -213,7 +213,7 @@ impl PctBuf {
     /// [`ErrorKind::Disallowed`](crate::ErrorKind::Disallowed) at the first character outside `set`, a `%` included;
     /// nothing is appended then.
     pub fn push_literal(&mut self, text: &str, set: &Set) -> Result<(), Error> {
-        check_literals(text, set, PercentRule::Refused)?;
+        check_literals(text, set)?;
         self.0.push_str(text);
         Ok(())
     }

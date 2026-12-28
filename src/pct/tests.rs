@@ -1,6 +1,6 @@
 //! Construction, access, splitting and decoding of `Pct`, and building, converting and looking up `PctBuf`.
 
-use crate::{ErrorKind, Pct, PctBuf, Percent, pct, rfc3986, whatwg};
+use crate::{ErrorKind, NonAscii, Pct, PctBuf, Percent, Set, pct, rfc3986, whatwg};
 use core::ops::Range;
 use std::{
     borrow::Cow,
@@ -26,6 +26,74 @@ fn construction_checks_escapes_and_characters() {
     assert_eq!(Pct::new_const("a%41").map(Pct::as_str), Some("a%41"));
     assert_eq!(Pct::new_const("a%4"), None);
     assert_eq!(pct!("x%20y").as_str(), "x%20y");
+}
+
+/// What [`Pct::new_in`] answers for `text`, found one character at a time: the first fault, if there is one.
+fn first_fault_in(text: &str, set: &Set) -> Option<(ErrorKind, usize)> {
+    let mut at = 0;
+    while let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) {
+        let digits = text.as_bytes().get(at + 1..at + 3);
+        at += match c {
+            '%' if digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) => 3,
+            '%' => return Some((ErrorKind::InvalidEscape, at)),
+            _ if set.contains_char(c) => c.len_utf8(),
+            _ => return Some((ErrorKind::Disallowed, at)),
+        };
+    }
+    None
+}
+
+#[test]
+fn the_first_fault_is_found_whether_escape_or_character() {
+    // The last set lacks hex digits, which stay allowed in an escape.
+    let sets = [
+        rfc3986::QUERY,
+        rfc3986::QUERY.with_non_ascii(NonAscii::Keep),
+        rfc3986::SEGMENT.with_non_ascii(NonAscii::Ucschar),
+        Set::from_ascii(b"abcxyz-").with_non_ascii(NonAscii::Ucschar),
+        Set::from_ascii(b"xyz-"),
+    ];
+    let pieces = [
+        "a",
+        "x",
+        "-xyz",
+        "%41",
+        "%aF",
+        "%4",
+        "%",
+        "%%",
+        "%zz",
+        "4",
+        "é",
+        "\u{E000}",
+        "/",
+        " ",
+        "%C3%A9%E2%82%AC",
+        "xyzxyzxyzxyzxyzxyz",
+    ];
+    let mut state = 0x9E37_79B9_u32;
+    let mut below = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        usize::try_from(state >> 8).unwrap() % bound
+    };
+    for _ in 0..if cfg!(miri) { 100 } else { 30_000 } {
+        // The pieces that every set takes make most of the text, so that a fault comes at any place.
+        let text: String = (0..below(40))
+            .map(|_| {
+                pieces[if below(12) == 0 {
+                    below(pieces.len())
+                } else {
+                    [1, 2, 3, 4, 14, 15][below(6)]
+                }]
+            })
+            .collect();
+        for set in &sets {
+            let found = Pct::new_in(&text, set).err().map(|error| (error.kind(), error.index()));
+            assert_eq!(found, first_fault_in(&text, set), "{text:?} {set:?}");
+        }
+    }
 }
 
 #[test]

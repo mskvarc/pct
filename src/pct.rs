@@ -109,8 +109,21 @@ impl Pct {
     /// let error = Pct::new_in("a/b", &rfc3986::SEGMENT).unwrap_err();
     /// assert_eq!((error.kind(), error.index()), (ErrorKind::Disallowed, 1));
     /// ```
+    #[inline]
     pub fn new_in<'a>(text: &'a str, set: &Set) -> Result<&'a Pct, Error> {
-        check_literals(text, set, PercentRule::Escape)?;
+        let bytes = text.as_bytes();
+        // Where every byte is a member or a `%`, an escape is all that can be wrong. A `%` is no member of any set.
+        // Long text of members alone, by far the most, is read once for that.
+        let class = set.scan_class();
+        let long = bytes.len() >= scan::SMALL;
+        if long && scan::find_stop(bytes, &class) == bytes.len() {
+            return Ok(Pct::cast(text));
+        }
+        if scan::find_stop(bytes, &class.with_byte(b'%')) == bytes.len() {
+            scan::validate(bytes)?;
+        } else {
+            check_escaped(text, set)?;
+        }
         Ok(Pct::cast(text))
     }
 
@@ -370,36 +383,56 @@ impl Pct {
     }
 }
 
-/// What a `%` in checked text must be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PercentRule {
-    /// The start of a valid escape.
-    Escape,
-    /// Nothing: text checked as literal characters holds no escape.
-    #[cfg(feature = "alloc")]
-    Refused,
+/// Checks that every `%` of `text` starts an escape and every other character is in `set`, for text in which the scan
+/// of [`Pct::new_in`] has stopped.
+///
+/// The members and the escapes are checked apart, each in one pass, and the fault that comes first counts. So escapes
+/// next to each other cost no more than members do.
+#[inline(never)]
+fn check_escaped(text: &str, set: &Set) -> Result<(), Error> {
+    let bytes = text.as_bytes();
+    let class = set.scan_class().with_byte(b'%');
+    let mut at = 0;
+    let disallowed = loop {
+        at += scan::find_stop(bytes.get(at..).unwrap_or_default(), &class);
+        if at == bytes.len() {
+            break None;
+        }
+        // A set may lack hex digits, which are no members where they stand in an escape.
+        if let Some(start) = (at.saturating_sub(2)..at).find(|&start| hex::escape_at(bytes, start).is_some()) {
+            at = start + 3;
+        } else if let Some(len) = member_len(bytes, at, set) {
+            at += len;
+        } else {
+            break Some(at);
+        }
+    };
+    match (scan::validate(bytes), disallowed) {
+        (Err(error), Some(at)) if error.index() > at => Err(Error::new(ErrorKind::Disallowed, at)),
+        (Ok(()), Some(at)) => Err(Error::new(ErrorKind::Disallowed, at)),
+        (escapes, _) => escapes,
+    }
 }
 
-/// Checks the characters of `text` against `set`; a `%` must be what `percent` says.
-fn check_literals(text: &str, set: &Set, percent: PercentRule) -> Result<(), Error> {
+/// Checks that every character of `text` is in `set`, for text that is taken as it is and so holds no escape.
+#[cfg(feature = "alloc")]
+fn check_literals(text: &str, set: &Set) -> Result<(), Error> {
     let bytes = text.as_bytes();
     let class = set.scan_class();
     let mut at = 0;
     loop {
         at += scan::find_stop(bytes.get(at..).unwrap_or_default(), &class);
-        let Some(&byte) = bytes.get(at) else {
+        if at == bytes.len() {
             return Ok(());
-        };
-        if byte == b'%' && percent == PercentRule::Escape {
-            hex::escape_at(bytes, at).ok_or(Error::new(ErrorKind::InvalidEscape, at))?;
-            at += 3;
-            continue;
         }
-        match char_at(bytes, at) {
-            Some(c) if !c.is_ascii() && set.decides_per_char() && set.contains_char(c) => at += c.len_utf8(),
-            Some(_) | None => return Err(Error::new(ErrorKind::Disallowed, at)),
-        }
+        at += member_len(bytes, at, set).ok_or(Error::new(ErrorKind::Disallowed, at))?;
     }
+}
+
+/// The length of the non-ASCII character at `at`, if `set` decides about such characters one at a time and has it.
+fn member_len(bytes: &[u8], at: usize, set: &Set) -> Option<usize> {
+    let c = char_at(bytes, at)?;
+    (!c.is_ascii() && set.decides_per_char() && set.contains_char(c)).then(|| c.len_utf8())
 }
 
 // A derive would show `Pct(..)` around the text.
