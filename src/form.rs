@@ -233,7 +233,7 @@ impl<'a> Field<'a> {
     pub fn decode_utf8_lossy(&self) -> Cow<'a, str> {
         match self.written_text() {
             Some(text) => Cow::Borrowed(text),
-            None => utf8::cow_str_lossy(self.decode()),
+            None => self.decode_checked_lossy(),
         }
     }
 
@@ -252,8 +252,22 @@ impl<'a> Field<'a> {
     pub fn decode_utf8(&self) -> Result<Cow<'a, str>, Utf8Error> {
         match self.written_text() {
             Some(text) => Ok(Cow::Borrowed(text)),
-            None => utf8::cow_str(self.decode()),
+            None => self.decode_checked(),
         }
+    }
+
+    /// [`decode_utf8_lossy`](Field::decode_utf8_lossy) of a field that is not known to be its own text. Out of line, so
+    /// that the answer for most fields, the text as it is written, is small enough to be inlined.
+    #[inline(never)]
+    fn decode_checked_lossy(&self) -> Cow<'a, str> {
+        utf8::cow_str_lossy(self.decode())
+    }
+
+    /// [`decode_utf8`](Field::decode_utf8) of a field that is not known to be its own text, out of line for the same
+    /// reason.
+    #[inline(never)]
+    fn decode_checked(&self) -> Result<Cow<'a, str>, Utf8Error> {
+        utf8::cow_str(self.decode())
     }
 
     /// The bytes as text, where they are known to be their own decoded text: what both decodings to text give then,

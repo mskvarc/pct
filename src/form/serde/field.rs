@@ -74,7 +74,12 @@ impl<'de> de::Deserializer<'de> for Field<'de> {
     }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeserializeError> {
-        match self.decode_utf8_lossy() {
+        // Most fields are text as they are written. The visitor gets that at once: a `Cow` that both kinds of field
+        // share would go through memory, where reading it waits for the stores.
+        if let Some(text) = self.written_text() {
+            return visitor.visit_borrowed_str(text);
+        }
+        match self.decode_checked_lossy() {
             Cow::Borrowed(text) => visitor.visit_borrowed_str(text),
             Cow::Owned(text) => visitor.visit_string(text),
         }
