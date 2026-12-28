@@ -29,7 +29,7 @@ use crate::scan::{
 use crate::scan::{DecodeWhole, simd::split};
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Members, Validate, Variants, fits, short_check, spelled_small},
     room_for,
 };
 #[cfg(any(feature = "alloc", test))]
@@ -63,6 +63,7 @@ use core::arch::{
         vminvq_u8,
         vmlaq_u8,
         vorrq_u8,
+        vpaddd_u64,
         vpaddq_u8,
         vqtbl1q_u8,
         vqtbl2q_u8,
@@ -179,7 +180,9 @@ impl Vector for Neon {
 
     #[inline(always)]
     fn any(self) -> bool {
-        vector_op!(vmaxvq_u8(self.0)) != 0
+        // The sum of the halves, which is zero for no two that hold `0xFF` and `0x00` alone and are not both zero: the
+        // lowest byte of one that is `0xFF` takes a `0x01` to come to zero.
+        vector_op!(vpaddd_u64(vreinterpretq_u64_u8(self.0))) != 0
     }
 
     #[inline(always)]
@@ -485,7 +488,7 @@ impl Compact for Neon {
 
     #[inline(always)]
     fn any_fault(self) -> bool {
-        self.and(self.splat(0x10)).any()
+        vector_op!(vmaxvq_u8(self.and(self.splat(0x10)).0)) != 0
     }
 
     #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
@@ -632,10 +635,16 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
     validator::validate(Neon::new(), bytes)
 }
 
+/// Whether every byte of `bytes` that `class` does not pass is known to belong to an escape.
+#[inline(never)]
+pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
+    validator::members(Neon::new(), Neon::new(), bytes, class)
+}
+
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at.
 #[inline]
 pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
-    decoder::nothing_to_decode::<_, M>(Neon::new(), bytes)
+    decoder::nothing_to_decode::<_, M>(Neon::new(), bytes, !M::STRICT)
 }
 
 /// The marks of the first 64 bytes of the form `rest`, for its splitter. Out of line: one call serves every pair of
@@ -706,6 +715,7 @@ pub(crate) fn variants() -> Variants {
         encodes: Vec::from([("neon", kernel)]),
         encode_shorts: Vec::from([("neon", small)]),
         validates: Vec::from(validates),
+        members: Vec::from([("neon", members as Members)]),
     }
 }
 

@@ -91,8 +91,9 @@ impl<'a> Room<'a> {
     }
 }
 
-/// A [`Room`] of `N` bytes, whose size a kernel need not ask for.
-pub(crate) struct Slot<'a, const N: usize>(&'a mut [MaybeUninit<u8>; N]);
+/// A [`Room`] of `N` bytes, whose size a kernel need not ask for. The bytes are open to the kernels alone, which write
+/// only initialised ones or what was there.
+pub(crate) struct Slot<'a, const N: usize>(pub(super) &'a mut [MaybeUninit<u8>; N]);
 
 impl<'a, const N: usize> Slot<'a, N> {
     /// The bytes of `buffer`.

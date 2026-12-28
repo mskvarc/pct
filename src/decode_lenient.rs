@@ -59,6 +59,7 @@ impl<'a> DecodeLenient<'a> {
     /// # Errors
     ///
     /// The `Utf8Error` of the decoded octets.
+    #[inline]
     pub fn into_utf8(self) -> Result<Cow<'a, str>, Utf8Error> {
         utf8::cow_str(self.into_bytes())
     }
@@ -69,6 +70,7 @@ impl<'a> DecodeLenient<'a> {
     /// assert_eq!(pct::decode_lenient("%FF").into_utf8_lossy(), "\u{FFFD}");
     /// ```
     #[must_use]
+    #[inline]
     pub fn into_utf8_lossy(self) -> Cow<'a, str> {
         utf8::cow_str_lossy(self.into_bytes())
     }

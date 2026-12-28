@@ -1,15 +1,20 @@
-//! The escape check: every `%` is followed by two hex digits.
+//! The escape check: every `%` is followed by two hex digits, and, for text of a set, every other byte is a member.
 #![expect(clippy::inline_always, reason = "the kernels must inline into the functions compiled with each vector feature")]
 
-use crate::scan::{
-    SMALL,
-    copy_into,
-    mode::Valid,
-    scalar,
-    simd::{
-        decoder::nothing_to_decode,
-        load::two_eights,
-        vector::{Vector, Words},
+use crate::{
+    hex,
+    scan::{
+        SMALL,
+        ScanClass,
+        copy_into,
+        mode::Valid,
+        scalar,
+        simd::{
+            decoder::nothing_to_decode,
+            load::{two_eights, vectors},
+            stops::kept,
+            vector::{Expand, Lookup, Vector, Words},
+        },
     },
 };
 
@@ -59,7 +64,7 @@ pub(super) fn block_mask<V: Vector>(token: V, block: &[u8; 64], marked: Marked<V
 #[inline(always)]
 pub(crate) fn surely_valid<V: Words>(token: V, bytes: &[u8]) -> bool {
     // The very question of a decoding, first and for every length, so that the two are one where both are asked.
-    if nothing_to_decode::<V, Valid>(token, bytes) {
+    if nothing_to_decode::<V, Valid>(token, bytes, false) {
         return true;
     }
     let (lanes, own) = if let (true, Some(whole)) = (bytes.len() == 16, bytes.first_chunk::<16>()) {
@@ -149,6 +154,77 @@ pub(crate) fn validate_medium<V: Vector>(token: V, bytes: &[u8]) -> Result<(), u
         *lanes = lanes.hex();
     }
     faults(place(escapes), place(V::masks(vectors)))
+}
+
+/// Whether every byte of `bytes` that `class` does not pass is a `%` that starts an escape or a digit of one: below 64
+/// bytes by the vectors of `narrow`, and by those of `wide` from there on.
+///
+/// The class, the `%` and the hex digits come from the same vectors, so that escapes next to each other cost no more
+/// than members do, and no byte is read twice.
+#[inline(always)]
+pub(crate) fn members<W: Lookup, V: Expand>(wide: W, narrow: V, bytes: &[u8], class: &ScanClass) -> bool {
+    let Some(last) = bytes.last_chunk::<64>() else {
+        return by_sixteens!(bytes.len(), |N| few_members::<V, N>(narrow, bytes, class));
+    };
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let mut previous = 0;
+    for block in blocks {
+        match members_after(wide, block, class, previous) {
+            Some(escapes) => previous = escapes,
+            None => return false,
+        }
+    }
+    if !tail.is_empty() {
+        // The last 64 bytes, of which some have been checked before, after the two bytes that lie before them.
+        let percent = |back: usize| u64::from(bytes.len().checked_sub(64 + back).and_then(|at| bytes.get(at)) == Some(&b'%'));
+        match members_after(wide, last, class, percent(1) << 63 | percent(2) << 62) {
+            Some(escapes) => previous = escapes,
+            None => return false,
+        }
+    }
+    // An escape that the end cuts.
+    previous >> 62 == 0
+}
+
+/// The mask of the `%` of `block`, if it passes the check of [`members`], for the mask `previous` of those of the 64
+/// bytes before it.
+#[inline(always)]
+fn members_after<V: Lookup>(token: V, block: &[u8; 64], class: &ScanClass, previous: u64) -> Option<u64> {
+    let escapes = block_mask(token, block, Marked::Equal(token.splat(b'%')));
+    let digits = escapes << 1 | escapes << 2 | previous >> 63 | previous >> 62;
+    let (lo, hi) = token.tables(class.ascii());
+    let (chunks, _) = V::split(block);
+    let members = if let (32, [first, second]) = (V::LANES, chunks) {
+        V::masks([kept(token.load(first), lo, hi, class.high()), kept(token.load(second), lo, hi, class.high())])
+    } else {
+        let mut lanes = [token; 4];
+        for (lanes, chunk) in lanes.iter_mut().zip(chunks) {
+            *lanes = kept(token.load(chunk), lo, hi, class.high());
+        }
+        V::masks(lanes)
+    };
+    let settled = members | escapes | digits == u64::MAX && (digits == 0 || digits & !block_mask(token, block, Marked::Hex) == 0);
+    settled.then_some(escapes)
+}
+
+/// [`members`] for input that fills `N` sixteens and is shorter than 64 bytes.
+#[inline(always)]
+fn few_members<V: Expand, const N: usize>(token: V, bytes: &[u8], class: &ScanClass) -> bool {
+    let Some(vectors) = vectors::<V, N>(token, bytes) else {
+        // Fewer than four bytes are an escape or a text that the caller looks at more closely.
+        return bytes.len() == 3 && hex::escape_at(bytes, 0).is_some();
+    };
+    let ((lo, hi), percent) = (token.tables(class.ascii()), token.splat(b'%'));
+    let (mut members, mut escapes, mut hex) = (vectors, vectors, vectors);
+    for (n, &lanes) in vectors.iter().enumerate() {
+        if let (Some(members), Some(escapes), Some(hex)) = (members.get_mut(n), escapes.get_mut(n), hex.get_mut(n)) {
+            (*members, *escapes, *hex) = (kept(lanes, lo, hi, class.high()), lanes.eq(percent), lanes.hex());
+        }
+    }
+    let (members, escapes, hex) = (V::masks(members), V::masks(escapes), V::masks(hex));
+    // The zeros past the end are no digits, so an escape that the end cuts is seen.
+    let digits = escapes << 1 | escapes << 2;
+    digits & !hex == 0 && !(members | escapes | digits) & ((1 << bytes.len()) - 1) == 0
 }
 
 /// The scalar check, for input the short and medium checks do not take: out of line, so that its loop costs their

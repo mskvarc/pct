@@ -28,6 +28,23 @@ impl AsciiBits {
     pub(crate) const fn words(self) -> [u64; 2] {
         [self.low, self.upper]
     }
+
+    /// Whether the class of these ASCII bytes and the treatment `high` of non-ASCII bytes passes `byte`, by the words
+    /// in their registers, where [`ScanClass::passes`] reads its table.
+    ///
+    /// The word is chosen by arithmetic, since a choice between the two of a constant class compiles to a read of
+    /// memory that is written for it first.
+    #[inline]
+    pub(crate) const fn passes(self, byte: u8, high: HighBytes) -> bool {
+        let upper = 0u64.wrapping_sub((byte >> 6 & 1) as u64);
+        let word = self.low ^ (self.low ^ self.upper) & upper;
+        let non_ascii = (byte >> 7) as u64;
+        let ascii = word >> (byte & 63) & 1 & (non_ascii ^ 1);
+        match high {
+            HighBytes::Stop => ascii == 1,
+            HighBytes::Pass => ascii | non_ascii == 1,
+        }
+    }
 }
 
 /// The bytes a scanner passes over.

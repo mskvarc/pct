@@ -39,6 +39,10 @@ pub(crate) fn count_stops_short(hay: &[u8], class: &ScanClass) -> usize {
 /// shorter than [`SMALL`](crate::scan::SMALL) bytes, as a number that is not 0.
 #[inline]
 pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    if src.len() < 4 {
+        // They fill no word either, and need no table.
+        return scalar::stops_of_few(src, ascii, high);
+    }
     u64::from(scalar::find_stop_words(src, &ScanClass::from_ascii(ascii, high)) != src.len())
 }
 
@@ -87,6 +91,12 @@ pub(crate) fn validate_medium(bytes: &[u8]) -> Result<(), usize> {
 /// Checks that every `%` of `bytes` starts an escape.
 pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
     scalar::validate(bytes)
+}
+
+/// Whether every byte of `bytes` that `class` does not pass belongs to an escape, in two passes. A digit that the class
+/// does not pass is taken for one that belongs to none.
+pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
+    scalar::find_stop_words(bytes, &class.with_byte(b'%')) == bytes.len() && validate(bytes).is_ok()
 }
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at.

@@ -53,8 +53,8 @@ pub(crate) trait Stored: Finish {
     const IN_SLICE: bool;
 }
 
-impl Stored for Slice<'_, '_> {
-    const IN_SLICE: bool = true;
+impl<const WHOLE: bool> Stored for Slice<'_, '_, WHOLE> {
+    const IN_SLICE: bool = WHOLE;
 }
 
 #[cfg(feature = "alloc")]
@@ -85,8 +85,11 @@ fn stop_lanes<V: Vector, M: Mode>(v: V) -> V {
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, from one or two vectors of
 /// overlapping loads. Each length has a test of its own, so that every one reads its mask straight from its compare.
+///
+/// With `trusted` the caller says that every `%` starts an escape or stays as it is, so that fewer than three bytes
+/// hold none that changes.
 #[inline(always)]
-pub(crate) fn nothing_to_decode<V: Words, M: Mode>(token: V, bytes: &[u8]) -> bool {
+pub(crate) fn nothing_to_decode<V: Words, M: Mode>(token: V, bytes: &[u8], trusted: bool) -> bool {
     if let (Some(first), Some(last)) = (bytes.first_chunk::<16>(), bytes.last_chunk::<16>()) {
         !stop_lanes::<V, M>(token.load(first)).or(stop_lanes::<V, M>(token.load(last))).any()
     } else if let Some(words) = two_eights(token, bytes) {
@@ -94,7 +97,7 @@ pub(crate) fn nothing_to_decode<V: Words, M: Mode>(token: V, bytes: &[u8]) -> bo
     } else if let Some(words) = two_fours(token, bytes) {
         !stop_lanes::<V, M>(words).any()
     } else {
-        !bytes.iter().any(|&byte| byte == b'%' || M::PLUS && byte == b'+')
+        trusted && !M::PLUS && bytes.len() < 3 || !bytes.iter().any(|&byte| byte == b'%' || M::PLUS && byte == b'+')
     }
 }
 
@@ -210,64 +213,90 @@ unsafe fn decode_step<V: Wide, M: Mode>(place: &mut Place<V>, bytes: V, percents
 
 /// Decodes `src`, 64 bytes or more, in mode `M` into `room`, a step of 32 bytes at a time.
 ///
-/// While enough bytes follow a step, and 32 of the room are left, its output goes there directly, and otherwise through
-/// a buffer. After two steps in a row without a `%` the kernel copies until it meets one. The last step is the last for
-/// which two bytes follow, without the lanes that the one before has decoded, and those two bytes start no escape.
+/// While enough bytes follow a step, and 32 of the room are left, its output goes there directly, and otherwise as
+/// [`decode_last`] says. After two steps in a row without a `%` the kernel copies until it meets one. The last step is
+/// the last 32 bytes, without the lanes that the one before has decoded, and nothing follows it that could be a digit.
 /// Where escapes follow one another for two steps, or from the start, they are taken three bytes at a time.
 ///
 /// `in_slice` says that the room is a caller's slice, of which no byte past the output may change.
 #[inline(always)]
 fn decode_steps<V: Wide, M: Mode>(token: V, src: &[u8], room: &mut Room<'_>, in_slice: bool) -> Filled {
-    let Some(last) = src.len().checked_sub(STEP + 2) else {
+    // Where the last step starts, and the last that two bytes follow.
+    let (Some(last), Some(followed)) = (src.len().checked_sub(STEP), src.len().checked_sub(STEP + 2)) else {
         return Err(NoRoom);
     };
     let start = src.as_ptr();
     let percent = token.splat(b'%');
     let mut place = decode_directly::<V, M>(token, src, room, in_slice);
-    while place.at < last + STEP {
-        let from = place.at.min(last);
+    while place.at < src.len() {
+        // The next step, one that starts a byte earlier where a single byte would follow it, or the last.
+        let from = if place.at >= last { last } else { place.at.min(followed) };
         let shared = place.at - from;
         if shared > 0 {
             place.before = first_digit::<V, M>(token, src.get(from..).unwrap_or_default());
         }
         #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
-        // SAFETY: two bytes of `src` at least lie behind the 32 from here, since `from` is not past the last place for
-        // them.
+        // SAFETY: 32 bytes of `src` at least start here, since `from` is not past the last place for them.
         let bytes = unsafe { token.load_at(start.add(from)) };
-        #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
-        // SAFETY: as above.
-        let ahead = unsafe { token.load_at(start.add(from + 2)) };
-        let percents = bytes.eq(percent).opaque();
-        let written = place.written;
-        let found = percents.mask();
-        if !in_slice && room.len() - written >= STEP {
-            let out = room.start();
-            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
-            // SAFETY: 32 bytes of the room are left.
-            let len = unsafe { decode_step::<V, M>(&mut place, bytes, percents, found, ahead, shared, out.add(written)) };
-            place.written += len;
+        let ahead = if from == last {
+            bytes.at_end()
         } else {
-            let mut buffer = [MaybeUninit::uninit(); STEP];
-            #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
-            // SAFETY: the buffer has 32 bytes.
-            let len = unsafe { decode_step::<V, M>(&mut place, bytes, percents, found, ahead, shared, buffer.as_mut_ptr().cast()) };
-            #[expect(unsafe_code, reason = "the kernel says how many bytes it wrote")]
-            // SAFETY: the kernel wrote the first `len` bytes of the buffer.
-            let output = unsafe { written_bytes(&buffer, len) };
-            place.written = room.copy(written, output).ok_or(NoRoom)?;
-        }
+            #[expect(unsafe_code, reason = "a vector load reads through a pointer")]
+            // SAFETY: two bytes follow those, since `from` is not past the last place that has them.
+            let ahead = unsafe { token.load_at(start.add(from + 2)) };
+            ahead
+        };
+        let percents = bytes.eq(percent).opaque();
+        decode_last::<V, M>(&mut place, bytes, percents, ahead, shared, room, in_slice)?;
         place.at = from + STEP;
     }
-    let mut faulty = M::STRICT && token.any_fault(place.faults);
-    for (n, &byte) in src.get(place.at..).unwrap_or_default().iter().enumerate() {
-        if place.carry >> n & 1 != 0 {
-            continue;
-        }
-        faulty |= M::STRICT && byte == b'%';
-        let byte = if M::PLUS && byte == b'+' { b' ' } else { byte };
-        place.written = room.copy(place.written, &[byte]).ok_or(NoRoom)?;
+    if M::STRICT && token.any_fault(place.faults) {
+        return Ok(Err(first_fault(src)));
     }
-    if faulty { Ok(Err(first_fault(src))) } else { Ok(Ok(place.written)) }
+    Ok(Ok(place.written))
+}
+
+/// [`decode_step`] near the end of the room or of the input.
+///
+/// Its output goes to `room` directly where 40 bytes of it are left. The stores may then reach eight bytes past the
+/// output, and in a slice those get back what they held. A buffer would be read back by a copy whose loads lie across
+/// its stores, and wait for them.
+#[inline(always)]
+fn decode_last<V: Wide, M: Mode>(
+    place: &mut Place<V>,
+    bytes: V,
+    percents: V,
+    ahead: V,
+    shared: usize,
+    room: &mut Room<'_>,
+    in_slice: bool,
+) -> Result<(), NoRoom> {
+    let found = percents.mask();
+    let mut rest = room.past(place.written);
+    if let Some(mut slot) = rest.slot::<{ STEP + 8 }>() {
+        let held = in_slice.then_some(*slot.0);
+        #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+        // SAFETY: the slot has 40 bytes.
+        let len = unsafe { decode_step::<V, M>(place, bytes, percents, found, ahead, shared, slot.start()) };
+        if let Some(held) = held {
+            // The eight bytes past the output get back what they held.
+            let past = slot.0.get_mut(len..).and_then(<[MaybeUninit<u8>]>::first_chunk_mut::<8>);
+            if let (Some(past), Some(held)) = (past, held.get(len..).and_then(<[MaybeUninit<u8>]>::first_chunk::<8>)) {
+                *past = *held;
+            }
+        }
+        place.written += len;
+        return Ok(());
+    }
+    let mut buffer = [MaybeUninit::uninit(); STEP];
+    #[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+    // SAFETY: the buffer has 32 bytes.
+    let len = unsafe { decode_step::<V, M>(place, bytes, percents, found, ahead, shared, buffer.as_mut_ptr().cast()) };
+    #[expect(unsafe_code, reason = "the kernel says how many bytes it wrote")]
+    // SAFETY: the kernel wrote the first `len` bytes of the buffer.
+    let output = unsafe { written_bytes(&buffer, len) };
+    place.written = room.copy(place.written, output).ok_or(NoRoom)?;
+    Ok(())
 }
 
 /// The steps of [`decode_steps`] whose output goes to `room` directly, and where they end.

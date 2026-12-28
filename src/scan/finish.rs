@@ -53,30 +53,33 @@ pub(crate) fn split_first(src: &[u8], first: usize) -> (&[u8], &[u8]) {
     src.split_at_checked(first.min(src.len().saturating_sub(SMALL))).unwrap_or((&[], src))
 }
 
-/// The start of a caller's slice, or of other room.
-pub(crate) struct Slice<'a, 'o> {
+/// The start of a caller's slice, of which no byte past the output may change where it is `WHOLE`, or of other room.
+pub(crate) struct Slice<'a, 'o, const WHOLE: bool> {
     /// The input.
     src: &'a [u8],
     /// Where the output goes.
     out: Room<'o>,
 }
 
-impl<'a, 'o> Slice<'a, 'o> {
+impl<'a, 'o, const WHOLE: bool> Slice<'a, 'o, WHOLE> {
     /// The output of `src` at the start of `out`.
     #[inline]
-    pub(crate) const fn new(src: &'a [u8], out: Room<'o>) -> Slice<'a, 'o> {
+    pub(crate) const fn new(src: &'a [u8], out: Room<'o>) -> Slice<'a, 'o, WHOLE> {
         Slice { src, out }
     }
 
     /// `output`, or [`NoRoom`] when it is longer than the slice.
     #[inline]
     fn filled(mut self, output: &[u8]) -> Filled {
-        self.out.copy(0, output).map(Ok).ok_or(NoRoom)
+        if self.out.copy(0, output).is_none() {
+            return Err(NoRoom);
+        }
+        Ok(Ok(output.len()))
     }
 }
 
 #[expect(clippy::inline_always, reason = "the answer is built inside the function compiled with the vector feature")]
-impl Finish for Slice<'_, '_> {
+impl<const WHOLE: bool> Finish for Slice<'_, '_, WHOLE> {
     type Answer = Filled;
 
     #[inline(always)]
@@ -96,7 +99,11 @@ impl Finish for Slice<'_, '_> {
     }
 
     #[inline(always)]
-    fn output<const ROOM: usize>(self, out: &[u8; ROOM], len: usize) -> Filled {
+    fn output<const ROOM: usize>(mut self, out: &[u8; ROOM], len: usize) -> Filled {
+        // A copy of a fixed length, where the bytes past the output may change and there is room for them.
+        if !WHOLE && len <= ROOM && self.out.word(0, out) {
+            return Ok(Ok(len));
+        }
         self.filled(out.get(..len).unwrap_or(out))
     }
 

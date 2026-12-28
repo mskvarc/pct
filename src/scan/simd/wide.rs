@@ -149,6 +149,8 @@ pub(crate) trait Wide: Copy {
     fn any_fault(self, faults: Self::Faults) -> bool;
     /// The lanes one further up, the last lane of `previous` first: what lies one byte before each lane.
     fn before(self, previous: Self) -> Self;
+    /// The lanes two further on, and zero in the last two: what lies two bytes after each lane at the end of an input.
+    fn at_end(self) -> Self;
     /// `high << 4 | low` in every lane, for the values that [`digit`](Wide::digit) gives digits.
     fn octet(high: Self, low: Self) -> Self;
     /// The lanes of `yes` where `lanes` is `0xFF`, and of `no` where it is `0x00`.
@@ -368,6 +370,11 @@ impl<V: Expand + Compact> Wide for Pair<V> {
     #[inline(always)]
     fn before(self, previous: Pair<V>) -> Pair<V> {
         Pair(self.0.before(previous.1), self.1.before(self.0))
+    }
+
+    #[inline(always)]
+    fn at_end(self) -> Pair<V> {
+        Pair(self.0.two_on(self.1), self.1.two_on(self.1.splat(0)))
     }
 
     #[inline(always)]

@@ -10,23 +10,26 @@ pub(crate) use crate::scan::DecodeWhole as ModeUnderTest;
 pub(crate) use crate::scan::mode::Mode as ModeUnderTest;
 #[cfg(feature = "alloc")]
 use crate::scan::whole::Decoded;
-use crate::scan::{
-    self,
-    AsciiBits,
-    Escapes,
-    Filled,
-    HighBytes,
-    NoRoom,
-    Room,
-    SHORT,
-    ScanClass,
-    Spelling,
-    backend,
-    finish::Slice,
-    mode::{Mode, Valid},
-    room::SLACK,
-    room_for,
-    scalar,
+use crate::{
+    hex,
+    scan::{
+        self,
+        AsciiBits,
+        Escapes,
+        Filled,
+        HighBytes,
+        NoRoom,
+        Room,
+        SHORT,
+        ScanClass,
+        Spelling,
+        backend,
+        finish::Slice,
+        mode::{Mode, Valid},
+        room::SLACK,
+        room_for,
+        scalar,
+    },
 };
 use alloc::vec::Vec;
 
@@ -55,6 +58,9 @@ pub(crate) type EscapeSmall = fn(&[u8], u64, AsciiBits, Spelling, &mut [u8]) -> 
 #[cfg(feature = "alloc")]
 pub(crate) type EscapeToVec = fn(&[u8], u64, AsciiBits, Spelling) -> Vec<u8>;
 
+/// Whether every byte that a class does not pass belongs to an escape, as [`scan::members`] says.
+pub(crate) type Members = fn(&[u8], &ScanClass) -> bool;
+
 /// The entry points a backend adds to the comparisons, each by name. The portable backend adds its short scans alone,
 /// since the dispatch is its entry point for the rest.
 #[derive(Default)]
@@ -73,6 +79,8 @@ pub(crate) struct Variants {
     pub(crate) encode_shorts: Vec<(&'static str, EncodeShort)>,
     /// Escape checks.
     pub(crate) validates: Vec<(&'static str, Validate)>,
+    /// Checks of members and escapes in one pass.
+    pub(crate) members: Vec<(&'static str, Members)>,
 }
 
 /// Escapes `src` into `out` as an encoder does for a sink: the bytes that `stops` finds, by `escape`.
@@ -293,11 +301,30 @@ pub(crate) fn validates() -> Vec<(&'static str, Validate)> {
     with_backend(common, backend::variants().validates)
 }
 
+/// The checks of members and escapes this CPU runs.
+pub(crate) fn members() -> Vec<(&'static str, Members)> {
+    let common: [(&str, Members); 1] = [("dispatch", scan::members)];
+    with_backend(common, backend::variants().members)
+}
+
+/// Whether every byte of `bytes` that `class` does not pass is the `%` of an escape or a digit of one, byte by byte.
+pub(crate) const fn scalar_members(bytes: &[u8], class: &ScanClass) -> bool {
+    let mut rest = bytes;
+    while let [first, after @ ..] = rest {
+        rest = match (first, after) {
+            (b'%', [high, low, after @ ..]) if hex::decode_pair(*high, *low).is_some() => after,
+            (byte, after) if *byte != b'%' && class.passes(*byte) => after,
+            _ => return false,
+        };
+    }
+    true
+}
+
 /// The decoders this CPU runs in mode `M`: into a caller's slice, and into a whole answer, which needs an allocator.
 pub(crate) fn decodes<M: ModeUnderTest>() -> Vec<(&'static str, Decode)> {
     let mut common: Vec<(&str, Decode)> = Vec::new();
     common.push(("into", |src, out| {
-        into_slices::<M>(src, |slice| scan::decode_into::<M>(src, Room::of(slice)), out)
+        into_slices::<M>(src, |slice| scan::decode_into::<M, true>(src, Room::of(slice)), out)
     }));
     common.push(("scalar", |src, out| {
         into_slices::<M>(src, |slice| scalar::decode::<M>(src, &mut Room::of(slice)), out)
@@ -307,7 +334,7 @@ pub(crate) fn decodes<M: ModeUnderTest>() -> Vec<(&'static str, Decode)> {
             src,
             |slice| {
                 if src.len() < scan::SMALL {
-                    scalar::decode_small::<M, _>(Slice::new(src, Room::of(slice)))
+                    scalar::decode_small::<M, _>(Slice::<true>::new(src, Room::of(slice)))
                 } else {
                     scalar::decode::<M>(src, &mut Room::of(slice))
                 }

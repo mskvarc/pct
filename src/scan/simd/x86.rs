@@ -303,6 +303,18 @@ fn count_stops_avx2(hay: &[u8], class: &ScanClass) -> usize {
     stops::count_stops(Avx2::new(), hay, class)
 }
 
+/// The check of the bytes that a class does not pass, with SSSE3.
+#[target_feature(enable = "ssse3")]
+fn members_ssse3(bytes: &[u8], class: &ScanClass) -> bool {
+    validator::members(Sse::<Shuffle>::new(), Sse::<Shuffle>::new(), bytes, class)
+}
+
+/// The check of the bytes that a class does not pass, with AVX2.
+#[target_feature(enable = "avx2,popcnt")]
+fn members_avx2(bytes: &[u8], class: &ScanClass) -> bool {
+    validator::members(Avx2::new(), Sse::<Shuffle>::new(), bytes, class)
+}
+
 /// The escaping kernel, with SSSE3: two vectors of sixteen bytes a step.
 ///
 /// # Safety
@@ -542,7 +554,7 @@ impl WithAvx2 {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn nothing_to_decode_sse2<M: Mode>(bytes: &[u8]) -> bool {
-    decoder::nothing_to_decode::<_, M>(Sse::<Baseline>::new(), bytes)
+    decoder::nothing_to_decode::<_, M>(Sse::<Baseline>::new(), bytes, !M::STRICT)
 }
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, with SSE2 at every level.
@@ -666,6 +678,10 @@ fn decode_baseline<M: Mode>(src: &[u8], room: &mut Room<'_>) -> Filled {
 /// on a CPU known to run the AVX2 level, and by [`stops_small_elsewhere`] otherwise.
 #[inline(always)]
 pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    if src.len() < 4 {
+        // They fill no vector, so they need no level of the CPU and no call.
+        return scalar::stops_of_few(src, ascii, high);
+    }
     with_avx512!(return stops_small_avx512(src, ascii, high));
     match WithAvx2::known() {
         Some(avx2) => avx2.stops_small(src, ascii, high),
@@ -816,6 +832,17 @@ pub(crate) fn validate_medium(bytes: &[u8]) -> Result<(), usize> {
     match level() {
         Level::Avx2 => feature_call!(validate_medium_avx2(bytes)),
         Level::Ssse3 | Level::Sse2 => feature_call!(validate_medium_sse2(bytes)),
+    }
+}
+
+/// Whether every byte of `bytes` that `class` does not pass is known to belong to an escape. SSE2 has no lookup of a
+/// class, and so knows of none.
+#[inline(never)]
+pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
+    match level() {
+        Level::Avx2 => feature_call!(members_avx2(bytes, class)),
+        Level::Ssse3 => feature_call!(members_ssse3(bytes, class)),
+        Level::Sse2 => false,
     }
 }
 

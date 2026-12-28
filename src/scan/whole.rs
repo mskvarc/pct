@@ -98,7 +98,7 @@ pub(crate) fn decode_onto<M: Mode>(bytes: &[u8], out: &mut Vec<u8>) {
     const { assert!(!M::STRICT, "a strict mode reports a fault, which this has no place for") };
     // No output is longer than its input, so there is room for any, and no other mode reports a fault.
     out.reserve(bytes.len());
-    if let Ok(Ok(len)) = decode_into::<M>(bytes, Room::spare(out)) {
+    if let Ok(Ok(len)) = decode_into::<M, false>(bytes, Room::spare(out)) {
         debug_assert!(len <= out.capacity() - out.len(), "a room of fewer than {len} bytes was filled");
         #[expect(unsafe_code, reason = "the decoder wrote the bytes past the length of the vector")]
         // SAFETY: the decoder wrote the first `len` bytes of the room, which is the spare capacity.

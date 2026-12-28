@@ -2,29 +2,19 @@
 
 use crate::scan::Room;
 
-/// Copies `bytes` into `out` from `at` and returns the end, or `at` unchanged when they do not fit. Slices shorter than
-/// 16 bytes are copied as two words that overlap, since a call to `memcpy` for each escape costs more than the copy,
-/// and slices of 16 to 256 bytes as 16-byte chunks, the last overlapping the one before, since `memcpy` branches on the
-/// length and those branches mispredict when lengths vary. The bytes are of any type of one byte, so that they may also
-/// be ones that are not initialised.
+/// Copies `bytes` into `out` from `at` and returns the end, or `at` unchanged when they do not fit. Up to 64 bytes
+/// are copied as two words or vectors that overlap, since a call to `memcpy` for each escape costs more than the copy,
+/// and more by `memcpy`. The bytes are of any type of one byte, so that they may also be ones that are not initialised.
 #[inline]
 pub(crate) fn copy_into<T: Copy>(out: &mut [T], at: usize, bytes: &[T]) -> usize {
     let Some(slot) = out.get_mut(at..at + bytes.len()) else {
         return at;
     };
-    match bytes.last_chunk::<16>() {
-        None => copy_short(slot, bytes),
-        Some(last) if bytes.len() <= 256 => {
-            let (chunks, _) = bytes.as_chunks::<16>();
-            let (slots, _) = slot.as_chunks_mut::<16>();
-            for (to, from) in slots.iter_mut().zip(chunks) {
-                *to = *from;
-            }
-            if let Some(to) = slot.last_chunk_mut::<16>() {
-                *to = *last;
-            }
-        }
-        Some(_) => slot.copy_from_slice(bytes),
+    match bytes.len() {
+        ..16 => copy_short(slot, bytes),
+        16..=32 => copy_ends::<T, 16>(slot, bytes),
+        33..=64 => copy_ends::<T, 32>(slot, bytes),
+        _ => slot.copy_from_slice(bytes),
     }
     at + bytes.len()
 }
@@ -33,32 +23,25 @@ pub(crate) fn copy_into<T: Copy>(out: &mut [T], at: usize, bytes: &[T]) -> usize
 /// overlap, or the one byte. A loop of bytes compiles to a call to `memcpy`, which costs more than this.
 #[inline]
 const fn copy_short<T: Copy>(slot: &mut [T], bytes: &[T]) {
-    if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
-        let (first, last) = (*first, *last);
-        if let Some(to) = slot.first_chunk_mut::<8>() {
+    match bytes.len() {
+        8.. => copy_ends::<T, 8>(slot, bytes),
+        4..8 => copy_ends::<T, 4>(slot, bytes),
+        2..4 => copy_ends::<T, 2>(slot, bytes),
+        _ => copy_ends::<T, 1>(slot, bytes),
+    }
+}
+
+/// Copies the first and the last `N` of `bytes` to the same places of `slot`, of the same length: all of them where
+/// there are `N` to `2 * N`, and nothing where there are fewer.
+#[inline]
+const fn copy_ends<T: Copy, const N: usize>(slot: &mut [T], bytes: &[T]) {
+    if let (Some(&first), Some(&last)) = (bytes.first_chunk::<N>(), bytes.last_chunk::<N>()) {
+        if let Some(to) = slot.first_chunk_mut::<N>() {
             *to = first;
         }
-        if let Some(to) = slot.last_chunk_mut::<8>() {
+        if let Some(to) = slot.last_chunk_mut::<N>() {
             *to = last;
         }
-    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
-        let (first, last) = (*first, *last);
-        if let Some(to) = slot.first_chunk_mut::<4>() {
-            *to = first;
-        }
-        if let Some(to) = slot.last_chunk_mut::<4>() {
-            *to = last;
-        }
-    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<2>(), bytes.last_chunk::<2>()) {
-        let (first, last) = (*first, *last);
-        if let Some(to) = slot.first_chunk_mut::<2>() {
-            *to = first;
-        }
-        if let Some(to) = slot.last_chunk_mut::<2>() {
-            *to = last;
-        }
-    } else if let (Some(&byte), Some(to)) = (bytes.first(), slot.first_mut()) {
-        *to = byte;
     }
 }
 

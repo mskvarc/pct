@@ -5,7 +5,7 @@ use crate::Error;
 use crate::scan::{
     Room,
     SMALL,
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, into_slices, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Members, Validate, Variants, fits, into_slices, short_check, spelled_small},
     finish::Slice,
     mode::Mode,
     room_for,
@@ -29,6 +29,8 @@ use crate::scan::{
             find_stop_short_avx2,
             find_stop_short_ssse3,
             find_stop_ssse3,
+            members_avx2,
+            members_ssse3,
             validate,
             validate_avx2,
             validate_medium,
@@ -120,6 +122,10 @@ pub(crate) fn variants() -> Variants {
         ("avx2", avx2, |bytes| feature_call!(validate_avx2(bytes))),
         ("x86", true, validate),
     ];
+    let members: [(&str, bool, Members); 2] = [
+        ("ssse3", ssse3, |bytes, class| feature_call!(members_ssse3(bytes, class))),
+        ("avx2", avx2, |bytes, class| feature_call!(members_avx2(bytes, class))),
+    ];
     with_avx512! {
         let (find_stops, find_stop_shorts, count_stop_shorts, count_stops, encodes, validates) = {
             let has = avx512();
@@ -146,6 +152,7 @@ pub(crate) fn variants() -> Variants {
         encodes: detected(&encodes),
         encode_shorts: detected(&encode_shorts(ssse3, avx2)),
         validates: detected(&validates),
+        members: detected(&members),
     }
 }
 
@@ -277,13 +284,21 @@ pub(crate) fn decodes<M: Mode>() -> Vec<(&'static str, Decode)> {
         (
             "sse2_into",
             true,
-            (|src, out| into_slices::<M>(src, |slice| decode_with_sse2::<M, _>(Slice::new(src, Room::of(slice))), out)) as Decode,
+            (|src, out| into_slices::<M>(src, |slice| decode_with_sse2::<M, _>(Slice::<true>::new(src, Room::of(slice))), out)) as Decode,
         ),
         ("ssse3_into", ssse3, |src, out| {
-            into_slices::<M>(src, |slice| feature_call!(decode_with_ssse3::<M, _>(Slice::new(src, Room::of(slice)))), out)
+            into_slices::<M>(
+                src,
+                |slice| feature_call!(decode_with_ssse3::<M, _>(Slice::<true>::new(src, Room::of(slice)))),
+                out,
+            )
         }),
         ("avx2_into", avx2, |src, out| {
-            into_slices::<M>(src, |slice| feature_call!(decode_with_avx2::<M, _>(Slice::new(src, Room::of(slice)))), out)
+            into_slices::<M>(
+                src,
+                |slice| feature_call!(decode_with_avx2::<M, _>(Slice::<true>::new(src, Room::of(slice)))),
+                out,
+            )
         }),
     ]);
     #[cfg(feature = "alloc")]

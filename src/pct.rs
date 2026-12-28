@@ -112,17 +112,15 @@ impl Pct {
     #[inline]
     pub fn new_in<'a>(text: &'a str, set: &Set) -> Result<&'a Pct, Error> {
         let bytes = text.as_bytes();
-        // Where every byte is a member or a `%`, an escape is all that can be wrong. A `%` is no member of any set.
-        // Long text of members alone, by far the most, is read once for that.
-        let class = set.scan_class();
-        let long = bytes.len() >= scan::SMALL;
-        if long && scan::find_stop(bytes, &class) == bytes.len() {
-            return Ok(Pct::cast(text));
-        }
-        if scan::find_stop(bytes, &class.with_byte(b'%')) == bytes.len() {
-            scan::validate(bytes)?;
+        // Text of members alone, by far the most, is read once. A `%` is no member of any set.
+        let first = if bytes.len() < 8 {
+            // Fewer steps than a vector takes.
+            bytes.iter().position(|&byte| !set.contains(byte)).unwrap_or(bytes.len())
         } else {
-            check_escaped(text, set)?;
+            scan::find_stop(bytes, &set.scan_class())
+        };
+        if first != bytes.len() {
+            check_escaped(text, set, first)?;
         }
         Ok(Pct::cast(text))
     }
@@ -323,7 +321,7 @@ impl Pct {
     /// unspecified.
     pub fn decode_to_slice(&self, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
         // Escapes that were validated have no fault, so the slice being short is all that can go wrong.
-        match scan::decode_into::<Valid>(self.as_bytes(), Room::of(out)) {
+        match scan::decode_into::<Valid, true>(self.as_bytes(), Room::of(out)) {
             Ok(Ok(len)) => Ok(len),
             Ok(Err(_)) | Err(NoRoom) => Err(BufferTooSmall::new(self.decoded_len())),
         }
@@ -360,6 +358,7 @@ impl Pct {
     ///
     /// The `Utf8Error` of the decoded octets.
     #[cfg(feature = "alloc")]
+    #[inline]
     pub fn decode_utf8(&self) -> Result<Cow<'_, str>, Utf8Error> {
         match self.decode() {
             Cow::Owned(decoded) => cow_str(Cow::Owned(decoded)),
@@ -383,16 +382,21 @@ impl Pct {
     }
 }
 
-/// Checks that every `%` of `text` starts an escape and every other character is in `set`, for text in which the scan
-/// of [`Pct::new_in`] has stopped.
+/// Checks that every `%` of `text` starts an escape and every other character is in `set`, for text whose first byte
+/// that is no ASCII member lies at `first`.
 ///
-/// The members and the escapes are checked apart, each in one pass, and the fault that comes first counts. So escapes
-/// next to each other cost no more than members do.
+/// Mostly the rest is checked in one pass, and escapes next to each other cost no more than members do. Where that does
+/// not settle it, the members and the escapes are checked apart, and the fault that comes first counts.
 #[inline(never)]
-fn check_escaped(text: &str, set: &Set) -> Result<(), Error> {
+fn check_escaped(text: &str, set: &Set, first: usize) -> Result<(), Error> {
     let bytes = text.as_bytes();
-    let class = set.scan_class().with_byte(b'%');
-    let mut at = 0;
+    let class = set.scan_class();
+    let rest = bytes.get(first..).unwrap_or_default();
+    if rest.first() == Some(&b'%') && scan::members(rest, &class) {
+        return Ok(());
+    }
+    let class = class.with_byte(b'%');
+    let mut at = first;
     let disallowed = loop {
         at += scan::find_stop(bytes.get(at..).unwrap_or_default(), &class);
         if at == bytes.len() {

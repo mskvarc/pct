@@ -105,7 +105,7 @@ pub(crate) fn find_stop_short<V: Lookup + Words>(token: V, hay: &[u8], ascii: As
         };
     }
     let Some((vector, half)) = two_words(token, hay) else {
-        return scalar::find_stop(hay, &ScanClass::from_ascii(ascii, high));
+        return hay.iter().position(|&byte| !ascii.passes(byte, high)).unwrap_or(len);
     };
     let (lo, hi) = token.tables(ascii);
     let kept = kept(vector, lo, hi, high);
@@ -139,7 +139,7 @@ pub(crate) fn stops_short<V: Lookup + Words>(token: V, hay: &[u8], ascii: AsciiB
         return stop_mask(front) | stop_mask(back) << (len - 16);
     }
     let Some((vector, half)) = two_words(token, hay) else {
-        return stops_of_fewest(hay, &ScanClass::from_ascii(ascii, high));
+        return scalar::stops_of_few(hay, ascii, high);
     };
     let kept = kept(vector, lo, hi, high);
     if kept.all() {
@@ -148,15 +148,6 @@ pub(crate) fn stops_short<V: Lookup + Words>(token: V, hay: &[u8], ascii: AsciiB
     let mask = stop_mask(kept);
     let part = (1 << half) - 1;
     mask & part | (mask >> half & part) << (len - half)
-}
-
-/// [`stops_short`] of fewer than four bytes, which fill no vector. The scan that stops at the first of them answers for
-/// input without any, by far the most, before a mask is worth its steps.
-fn stops_of_fewest(hay: &[u8], class: &ScanClass) -> u64 {
-    if scalar::find_stop(hay, class) == hay.len() {
-        return 0;
-    }
-    hay.iter().enumerate().fold(0, |mask, (at, &byte)| mask | u64::from(!class.passes(byte)) << at)
 }
 
 /// [`stops_short`] for input of 32 to 63 bytes: the vectors from its start and those that end with it, which overlap.

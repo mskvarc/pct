@@ -410,6 +410,14 @@ fn find_fault(bytes: &[u8]) -> Result<(), usize> {
     validate_blocks(bytes.get(start..).unwrap_or_default()).map_err(|at| start + at)
 }
 
+/// Whether every byte of `bytes` that `class` does not pass is a `%` that starts an escape or a digit of one, in one
+/// pass where a kernel can. `false` also stands for not knowing: where no kernel of the backend looks a class up, where
+/// the class passes some non-ASCII characters alone, and for fewer than four bytes. The caller then looks at each byte
+/// that it does not pass.
+pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
+    backend::members(bytes, class)
+}
+
 /// The backend's check of input of 33 to 63 bytes, out of line, so that the short path stays small.
 #[inline(never)]
 fn validate_medium(bytes: &[u8]) -> Result<(), usize> {
@@ -436,11 +444,11 @@ fn short_and_unchanged<M: Mode>(bytes: &[u8]) -> bool {
     bytes.len() <= TWO_VECTORS && backend::nothing_to_decode::<M>(bytes)
 }
 
-/// Decodes the whole of `bytes` in mode `M` into `out`, of which it writes the output and no more. Without
-/// room for the output, what it then holds is unspecified.
+/// Decodes the whole of `bytes` in mode `M` into `out`, of which it writes the output and no more where `WHOLE` says
+/// so. Without room for the output, what it then holds is unspecified.
 #[inline]
-pub(crate) fn decode_into<M: Mode>(bytes: &[u8], out: Room<'_>) -> Filled {
-    let answer = Slice::new(bytes, out);
+pub(crate) fn decode_into<M: Mode, const WHOLE: bool>(bytes: &[u8], out: Room<'_>) -> Filled {
+    let answer = Slice::<WHOLE>::new(bytes, out);
     // What answers for input that nothing changes comes before anything that only a change needs.
     if short_and_unchanged::<M>(bytes) {
         return answer.unchanged();

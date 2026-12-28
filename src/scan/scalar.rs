@@ -5,7 +5,7 @@
 use crate::scan::{owned::new_short_vector, room_for};
 use crate::{
     hex,
-    scan::{AsciiBits, Escapes, Filled, Finish, Room, SHORT, SMALL, ScanClass, SliceSink, Slot, Spelling, copy_into, mode::Mode},
+    scan::{AsciiBits, Escapes, Filled, Finish, HighBytes, Room, SHORT, SMALL, ScanClass, SliceSink, Slot, Spelling, copy_into, mode::Mode},
 };
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -170,6 +170,19 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
 pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
     hay.iter().position(|&byte| !class.passes(byte)).unwrap_or(hay.len())
+}
+
+/// The bytes of `src`, fewer than 64, that the class of the ASCII bytes `ascii` and the treatment `high` of non-ASCII
+/// bytes does not pass, as one bit each from bit 0 on: for so few that they fill no vector. A test of each byte alone
+/// answers for input without any, by far the most, before a mask is worth its steps.
+#[inline]
+pub(crate) fn stops_of_few(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    if src.iter().all(|&byte| ascii.passes(byte, high)) {
+        return 0;
+    }
+    src.iter()
+        .enumerate()
+        .fold(0, |stops, (at, &byte)| stops | u64::from(!ascii.passes(byte, high)) << at)
 }
 
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`, a word at a time.

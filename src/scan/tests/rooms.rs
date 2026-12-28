@@ -190,14 +190,14 @@ fn a_decoding_keeps_within_its_input_and_its_room() {
                     for spare in [0, 1, 7, 40] {
                         to.with(expected.len() + spare, |out| {
                             out.fill(0xA5);
-                            assert!(matches!(decode_into::<$mode>(input, Room::of(out)), Ok(Ok(len)) if len == expected.len()), "{src:?}");
+                            assert!(matches!(decode_into::<$mode, true>(input, Room::of(out)), Ok(Ok(len)) if len == expected.len()), "{src:?}");
                             let (output, after) = out.split_at(expected.len());
                             assert_eq!(output, expected, "{src:?}");
                             assert!(after.iter().all(|&byte| byte == 0xA5), "a byte past the output was written for {src:?}");
                         });
                     }
                     if let Some(short) = expected.len().checked_sub(1) {
-                        to.with(short, |out| assert!(decode_into::<$mode>(input, Room::of(out)).is_err(), "{src:?}"));
+                        to.with(short, |out| assert!(decode_into::<$mode, true>(input, Room::of(out)).is_err(), "{src:?}"));
                     }
                     let mut onto = Vec::new();
                     decode_onto::<$mode>(input, &mut onto);

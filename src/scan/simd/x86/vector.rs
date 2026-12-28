@@ -1090,6 +1090,11 @@ impl Wide for Avx2 {
     }
 
     #[inline(always)]
+    fn at_end(self) -> Avx2 {
+        DecodeLanes::two_on(self, Vector::splat(self, 0))
+    }
+
+    #[inline(always)]
     fn octet(high: Avx2, low: Avx2) -> Avx2 {
         DecodeLanes::pack(high, low)
     }

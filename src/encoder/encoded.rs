@@ -84,6 +84,8 @@ pub struct Encoded<'a> {
 enum Scanned<'a> {
     /// Nothing to escape: the rest as it is.
     Plain(&'a str),
+    /// The same of input shorter than [`scan::SMALL`] bytes.
+    Few(&'a str),
     /// Input shorter than [`scan::SMALL`] bytes that is escaped whole.
     Short(Short<'a>),
 }
@@ -95,7 +97,7 @@ impl<'a> Scanned<'a> {
     #[inline(always)]
     fn into_cow(self) -> Cow<'a, str> {
         match self {
-            Scanned::Plain(all) => Cow::Borrowed(all),
+            Scanned::Plain(all) | Scanned::Few(all) => Cow::Borrowed(all),
             Scanned::Short(short) => Cow::Owned(short.into_string()),
         }
     }
@@ -104,7 +106,7 @@ impl<'a> Scanned<'a> {
     #[inline(always)]
     fn into_string(self) -> String {
         match self {
-            Scanned::Plain(all) => String::from(all),
+            Scanned::Plain(all) | Scanned::Few(all) => String::from(all),
             Scanned::Short(short) => short.into_string(),
         }
     }
@@ -116,8 +118,9 @@ impl Scanned<'_> {
     #[inline(always)]
     fn put<S: Sink>(self, sink: &mut S) -> Result<(), S::Full> {
         match self {
-            Scanned::Plain("") => Ok(()),
+            Scanned::Plain("") | Scanned::Few("") => Ok(()),
             Scanned::Plain(all) => sink.text(all),
+            Scanned::Few(all) => sink.few(all),
             Scanned::Short(short) => short.put(sink),
         }
     }
@@ -329,7 +332,7 @@ impl<'a> Encoded<'a> {
         let short = unsafe { Short::scan(rest, ascii, spelling) };
         match short {
             Some(short) => Some(Scanned::Short(short)),
-            None => input.piece(position, bytes.len()).map(Scanned::Plain),
+            None => input.piece(position, bytes.len()).map(Scanned::Few),
         }
     }
 
@@ -691,6 +694,12 @@ trait Sink {
     /// Appends a run of the input that stays as it is.
     fn text(&mut self, text: &str) -> Result<(), Self::Full>;
 
+    /// [`text`](Sink::text) shorter than [`scan::SMALL`] bytes.
+    #[inline]
+    fn few(&mut self, text: &str) -> Result<(), Self::Full> {
+        self.text(text)
+    }
+
     /// Appends gathered output, whole characters: escapes, the `+` of spaces and copied runs.
     fn put(&mut self, bytes: &[u8]) -> Result<(), Self::Full>;
 
@@ -718,8 +727,8 @@ const unsafe fn octets_of(text: &mut String) -> &mut Vec<u8> {
     unsafe { text.as_mut_vec() }
 }
 
-/// Appends `text` to `out` by a few words where it is short and there is room, since `push_str` calls `memcpy` whatever
-/// the length. Out of line, as that call would be.
+/// Appends `text`, shorter than [`scan::SMALL`] bytes, to `out` by a few words where there is room, since `push_str`
+/// calls `memcpy` whatever the length. Out of line, as that call would be.
 #[cfg(feature = "alloc")]
 #[inline(never)]
 fn append(out: &mut String, text: &str) {
@@ -774,6 +783,12 @@ impl Sink for String {
 
     #[inline]
     fn text(&mut self, text: &str) -> Result<(), Infallible> {
+        self.push_str(text);
+        Ok(())
+    }
+
+    #[inline]
+    fn few(&mut self, text: &str) -> Result<(), Infallible> {
         append(self, text);
         Ok(())
     }

@@ -41,11 +41,48 @@ pub(crate) fn escaped_char_at(lead: u8, bytes: &[u8], at: usize) -> Option<(char
     Some((c, 3 * len))
 }
 
+/// `bytes` as text, if they are UTF-8. The answer for up to 32 bytes of ASCII is found where it is asked for, in fewer
+/// steps than the call takes that checks any other.
+#[cfg(feature = "alloc")]
+#[inline]
+fn text(bytes: &[u8]) -> Result<&str, Utf8Error> {
+    if short_ascii(bytes) {
+        #[expect(unsafe_code, reason = "text of ASCII bytes without the UTF-8 check that ASCII never fails")]
+        // SAFETY: every byte is ASCII, and every sequence of ASCII bytes is UTF-8.
+        let text = unsafe { str::from_utf8_unchecked(bytes) };
+        return Ok(text);
+    }
+    str::from_utf8(bytes)
+}
+
+/// Whether `bytes` are at most 32, all of them ASCII, from two words that overlap where there are more than three.
+#[cfg(feature = "alloc")]
+#[inline]
+fn short_ascii(bytes: &[u8]) -> bool {
+    const HIGH: u128 = u128::from_ne_bytes([0x80; 16]);
+    if bytes.len() > 32 {
+        return false;
+    }
+    let ends = if let (Some(first), Some(last)) = (bytes.first_chunk::<16>(), bytes.last_chunk::<16>()) {
+        u128::from_le_bytes(*first) | u128::from_le_bytes(*last)
+    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        u128::from(u64::from_le_bytes(*first) | u64::from_le_bytes(*last))
+    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        u128::from(u32::from_le_bytes(*first) | u32::from_le_bytes(*last))
+    } else {
+        // Three bytes at most: the first, the last and one between them.
+        let byte = |at: usize| u128::from(bytes.get(at).copied().unwrap_or_default());
+        byte(0) | byte(bytes.len() / 2) | byte(bytes.len().saturating_sub(1))
+    };
+    ends & HIGH == 0
+}
+
 /// The octets as UTF-8 text, checked strictly, borrowed when they are borrowed.
 #[cfg(feature = "alloc")]
+#[inline]
 pub(crate) fn cow_str(octets: Cow<'_, [u8]>) -> Result<Cow<'_, str>, Utf8Error> {
     match octets {
-        Cow::Borrowed(bytes) => str::from_utf8(bytes).map(Cow::Borrowed),
+        Cow::Borrowed(bytes) => text(bytes).map(Cow::Borrowed),
         Cow::Owned(bytes) => String::from_utf8(bytes).map(Cow::Owned).map_err(|error| error.utf8_error()),
     }
 }
@@ -55,9 +92,10 @@ pub(crate) fn cow_str(octets: Cow<'_, [u8]>) -> Result<Cow<'_, str>, Utf8Error> 
 /// Valid octets, by far the most, take the strict check alone, which reads ASCII a word at a time where the lossy
 /// conversion reads it a byte at a time.
 #[cfg(feature = "alloc")]
+#[inline]
 pub(crate) fn cow_str_lossy(octets: Cow<'_, [u8]>) -> Cow<'_, str> {
     match octets {
-        Cow::Borrowed(bytes) => match str::from_utf8(bytes) {
+        Cow::Borrowed(bytes) => match text(bytes) {
             Ok(text) => Cow::Borrowed(text),
             Err(_) => String::from_utf8_lossy(bytes),
         },
@@ -70,10 +108,37 @@ pub(crate) fn cow_str_lossy(octets: Cow<'_, [u8]>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "alloc")]
+    use crate::utf8::text;
     use crate::{
         hex,
         utf8::{char_at, escaped_char_at, sequence_len},
     };
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn short_text_is_checked_at_every_byte() {
+        for len in 0..40 {
+            let mut bytes = std::vec![b'a'; len];
+            assert_eq!(text(&bytes).map(str::len), Ok(len));
+            for at in 0..len {
+                bytes[at] = 0x80;
+                assert_eq!(text(&bytes), str::from_utf8(&bytes), "{len} {at}");
+                bytes[at] = 0x7F;
+                assert_eq!(text(&bytes), str::from_utf8(&bytes), "{len} {at}");
+            }
+            // Every byte the same, and two that are not ASCII beside ones that are.
+            for byte in [0x7F, 0x80, 0xFF] {
+                bytes.fill(byte);
+                assert_eq!(text(&bytes), str::from_utf8(&bytes), "{len} of {byte:#x}");
+            }
+            for at in 1..len {
+                bytes.fill(b'a');
+                bytes[at - 1..=at].fill(0xFF);
+                assert_eq!(text(&bytes), str::from_utf8(&bytes), "{len} {at}");
+            }
+        }
+    }
 
     #[test]
     fn characters_are_read_at_their_first_byte_only() {

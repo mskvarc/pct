@@ -33,7 +33,7 @@ use crate::scan::{
 use crate::scan::{DecodeWhole, simd::split};
 #[cfg(any(test, pct_fuzzing))]
 use crate::scan::{
-    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Validate, Variants, fits, short_check, spelled_small},
+    backends::{CountStops, Decode, Encode, EncodeShort, FindStop, Members, Validate, Variants, fits, short_check, spelled_small},
     room_for,
 };
 #[cfg(any(feature = "alloc", test))]
@@ -543,10 +543,16 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), usize> {
     validator::validate(Simd128::new(), bytes)
 }
 
+/// Whether every byte of `bytes` that `class` does not pass is known to belong to an escape.
+#[inline(never)]
+pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
+    validator::members(Simd128::new(), Simd128::new(), bytes, class)
+}
+
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at.
 #[inline]
 pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
-    decoder::nothing_to_decode::<_, M>(Simd128::new(), bytes)
+    decoder::nothing_to_decode::<_, M>(Simd128::new(), bytes, !M::STRICT)
 }
 
 /// The marks of the first 64 bytes of the form `rest`, for its splitter. Out of line: one call serves every pair of
@@ -620,6 +626,7 @@ pub(crate) fn variants() -> Variants {
         encodes: Vec::from([("simd128", kernel)]),
         encode_shorts: Vec::from([("simd128", small)]),
         validates: Vec::from(validates),
+        members: Vec::from([("simd128", members as Members)]),
     }
 }
 

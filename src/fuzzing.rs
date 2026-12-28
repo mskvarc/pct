@@ -34,7 +34,9 @@ use crate::{
             encodes,
             find_stop_shorts,
             find_stops,
+            members,
             scalar_decoded,
+            scalar_members,
             validates,
         },
         mode::{Checked, Form, Lenient, Valid},
@@ -144,6 +146,10 @@ pub fn scanners(data: &[u8]) {
     let valid = scalar::validate(hay);
     for (name, validate) in validates() {
         assert_eq!(validate(hay), valid, "{name}");
+    }
+    let settled = scalar_members(hay, &class);
+    for (name, members) in members() {
+        assert!(!members(hay, &class) || settled, "{name}");
     }
     if valid.is_ok() {
         let expected = scalar_decoded(hay);

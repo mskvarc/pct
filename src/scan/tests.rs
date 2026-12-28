@@ -13,7 +13,20 @@ use crate::{
         Room,
         SMALL,
         ScanClass,
-        backends::{count_stop_shorts, count_stops, decodes, encode_all, encode_shorts, encodes, find_stop_shorts, find_stops, scalar_decoded, validates},
+        backends::{
+            count_stop_shorts,
+            count_stops,
+            decodes,
+            encode_all,
+            encode_shorts,
+            encodes,
+            find_stop_shorts,
+            find_stops,
+            members,
+            scalar_decoded,
+            scalar_members,
+            validates,
+        },
         encode_whole,
         mode::Valid,
         room::SLACK,
@@ -106,6 +119,64 @@ fn escape_checks_agree_with_the_scalar_check() {
                 for (name, validate) in validates() {
                     assert_eq!(validate(&bytes), expected, "{name} {:?}", String::from_utf8_lossy(&bytes));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn members_and_escapes_are_told_from_all_else_in_one_pass() {
+    let mut numbers = Numbers(0x9E6D_62D0_6F6A_02C1);
+    let unreserved = rfc3986::UNRESERVED.scan_class();
+    // Without its digits, a class passes no digit of an escape.
+    let letters = (b'0'..=b'9').fold(unreserved, ScanClass::without);
+    for class in [unreserved, unreserved.with_high(HighBytes::Pass), letters] {
+        // Under Miri one length for each number of sixteens that a kernel reads, and two of 64 bytes and more.
+        let lens: Vec<usize> = if cfg!(miri) {
+            Vec::from([3, 15, 32, 47, 63, 64, 67])
+        } else {
+            lengths().collect()
+        };
+        let texts = lens.into_iter().flat_map(|len| {
+            (0..=len).step_by(if cfg!(miri) { 31 } else { 1 }).flat_map(move |at| {
+                [
+                    &b"%41"[..],
+                    b"%4",
+                    b"%",
+                    b"%%41",
+                    b"%4%",
+                    b"%g1",
+                    b"%1g",
+                    b"%Ff%",
+                    b"/",
+                    b"\xC3\xA9",
+                    b"%41%C3%A9%2F",
+                ]
+                .map(|insert| with_at(len, at, insert))
+            })
+        });
+        let random = (0..if cfg!(miri) { 5 } else { 3000 }).map(|_| {
+            let (len, faulty) = (numbers.below(200), numbers.below(4) == 0);
+            let mut text = Vec::new();
+            while text.len() < len {
+                match numbers.below(3) {
+                    0 => text.extend_from_slice(b"%7e"),
+                    1 => text.push(b"ab~-"[numbers.below(4)]),
+                    _ if faulty && numbers.below(20) == 0 => text.push(b"/%0"[numbers.below(3)]),
+                    _ => text.extend_from_slice(b"%00%AF"),
+                }
+            }
+            text
+        });
+        for text in texts.chain(random) {
+            let expected = scalar_members(&text, &class);
+            for (name, members) in members() {
+                let answer = members(&text, &class);
+                assert!(!answer || expected, "{name} {:?}", String::from_utf8_lossy(&text));
+                // The dispatch may be to a backend without such a kernel, and fewer than four bytes are left to the
+                // caller.
+                let unknown = text.len() < 4 || name == "dispatch";
+                assert!(answer || !expected || unknown, "{name} {:?}", String::from_utf8_lossy(&text));
             }
         }
     }
