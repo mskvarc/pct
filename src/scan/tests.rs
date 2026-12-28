@@ -295,6 +295,36 @@ fn short_class_scans_agree_with_the_scalar_scan() {
     }
 }
 
+/// On a CPU that is not known to run it, it writes nothing.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn a_scan_that_copies_finds_the_same_stops_and_writes_the_input_alone() {
+    use crate::scan::{copy_small, stops_small};
+    for class in &test_classes() {
+        let (ascii, high) = (class.ascii(), class.high());
+        for len in 0..SMALL {
+            for at in (0..=len).step_by(if cfg!(miri) { 9 } else { 1 }) {
+                for insert in [&b"a"[..], b" ", b"\xC3", b"%", b"\x7F", b"  "] {
+                    let src = with_at(len, at, insert);
+                    let mut out = [0xA5; SMALL + 8];
+                    let mut expected = out;
+                    // This scan detects the level of the CPU, which the other only reads.
+                    let stops = stops_small(&src, ascii, high);
+                    if let Some(shorter) = len.checked_sub(1) {
+                        assert_eq!(copy_small(&src, ascii, high, &mut Room::of(&mut out[..shorter])), None);
+                        assert_eq!(out, expected, "{class:?} {src:?}");
+                    }
+                    if let Some(found) = copy_small(&src, ascii, high, &mut Room::of(&mut out[..len])) {
+                        assert_eq!(found, stops, "{class:?} {src:?}");
+                        expected[..len].copy_from_slice(&src);
+                    }
+                    assert_eq!(out, expected, "{class:?} {src:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn short_counts_of_stops_agree_with_the_scalar_count() {
     for class in &test_classes() {

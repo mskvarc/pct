@@ -43,9 +43,8 @@ pub(super) fn stop_mask<V: Vector>(kept: V) -> u64 {
 
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
 #[inline(always)]
-pub(crate) fn find_stop<V: Lookup>(token: V, hay: &[u8], class: &ScanClass) -> usize {
-    let (lo, hi) = token.tables(class.ascii());
-    let high = class.high();
+pub(crate) fn find_stop<V: Lookup>(token: V, hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    let (lo, hi) = token.tables(ascii);
     let (chunks, _) = V::split(hay);
     let (quads, singles) = chunks.as_chunks::<4>();
     for (q, [qa, qb, qc, qd]) in quads.iter().enumerate() {
@@ -74,8 +73,8 @@ pub(crate) fn find_stop<V: Lookup>(token: V, hay: &[u8], class: &ScanClass) -> u
             let mask = stop_mask(kept(token.load(last), lo, hi, high)) >> (done + V::LANES - hay.len());
             if mask == 0 { hay.len() } else { done + mask.trailing_zeros() as usize }
         }
-        // Input shorter than one vector.
-        None => done + scalar::find_stop_words(hay.get(done..).unwrap_or_default(), class),
+        // Input shorter than one vector, the only one that needs the class in memory.
+        None => done + scalar::find_stop_words(hay.get(done..).unwrap_or_default(), &ScanClass::from_ascii(ascii, high)),
     }
 }
 

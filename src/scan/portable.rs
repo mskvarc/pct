@@ -24,6 +24,12 @@ pub(crate) fn find_stop_short(hay: &[u8], class: &ScanClass) -> usize {
     scalar::find_stop_words(hay, class)
 }
 
+/// [`find_stop_short`] for a class that no caller has as a constant.
+#[inline]
+pub(crate) fn find_stop_any(hay: &[u8], class: &ScanClass) -> usize {
+    find_stop_short(hay, class)
+}
+
 /// The number of bytes of `hay` that `class` does not pass.
 pub(crate) fn count_stops(hay: &[u8], class: &ScanClass) -> usize {
     scalar::count_stops(hay, class)
@@ -44,6 +50,21 @@ pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 
         return scalar::stops_of_few(src, ascii, high);
     }
     u64::from(scalar::find_stop_words(src, &ScanClass::from_ascii(ascii, high)) != src.len())
+}
+
+/// Copies `src`, shorter than 64 bytes, to the start of `room` and gives what [`stops_small`] gives for it, or `None`,
+/// with nothing written, where `room` is shorter.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn copy_small(src: &[u8], ascii: AsciiBits, high: HighBytes, room: &mut Room<'_>) -> Option<u64> {
+    room.copy(0, src)?;
+    Some(stops_small(src, ascii, high))
+}
+
+/// [`stops_small`] of fewer than 32 bytes.
+#[inline]
+pub(crate) fn stops_short(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    stops_small(src, ascii, high)
 }
 
 /// Escapes `src` into `room` as `escapes` says, a byte at a time, and asks at every byte whether there is room.

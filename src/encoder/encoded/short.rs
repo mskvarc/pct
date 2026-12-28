@@ -41,6 +41,29 @@ impl<'a> Short<'a> {
         }
     }
 
+    /// Writes the output of `rest`, as [`scan`](Short::scan) takes it, to `sink`: the copy that the scan makes, or the
+    /// escaping in its place where a byte is escaped. `None`, with nothing written, where `sink` has no room for the
+    /// copy or the CPU is not known to have such a scan.
+    ///
+    /// # Safety
+    ///
+    /// As for [`scan`](Short::scan).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+    #[inline(always)]
+    pub(super) unsafe fn copy<S: Sink>(rest: &'a [u8], ascii: AsciiBits, spelling: Spelling, sink: &mut S) -> Option<Result<(), S::Full>> {
+        let stops = scan::copy_small(rest, ascii, spelling.high, &mut sink.room())?;
+        if stops != 0 {
+            return Some(Short { rest, stops, ascii, spelling }.put(sink));
+        }
+        // SAFETY: the scan wrote `rest` to the start of the room. Every byte of it stays, so it is ASCII where the
+        // spelling escapes every non-ASCII byte, and UTF-8 otherwise, as the caller says.
+        unsafe {
+            sink.advance(rest.len());
+        }
+        Some(Ok(()))
+    }
+
     /// The output as a string.
     #[cfg(feature = "alloc")]
     #[inline(always)]

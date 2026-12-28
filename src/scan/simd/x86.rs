@@ -100,20 +100,24 @@ use crate::scan::{
     Slot,
     Spelling,
     mode::Mode,
+    room::initialised,
     scalar,
     simd::{
         decoder::{self, Stored},
         encoder,
         stops,
         validator,
+        vector::{Lookup as _, Vector as _, Words as _},
         wide::Pair,
         x86::vector::{Avx2, Baseline, Shuffle, Sse},
     },
+    sink,
 };
 #[cfg(feature = "alloc")]
 use crate::scan::{DecodeWhole, simd::split, whole::Whole};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::{mem::MaybeUninit, slice};
 with_detection! {
     use core::sync::atomic::{AtomicU8, Ordering};
 }
@@ -306,16 +310,16 @@ fn validate_medium_sse2(bytes: &[u8]) -> Result<(), usize> {
 
 /// The class scan, with SSSE3.
 #[target_feature(enable = "ssse3")]
-fn find_stop_ssse3(hay: &[u8], class: &ScanClass) -> usize {
-    stops::find_stop(Sse::<Shuffle>::new(), hay, class)
+fn find_stop_ssse3(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    stops::find_stop(Sse::<Shuffle>::new(), hay, ascii, high)
 }
 
 /// The class scan, with AVX2: thirty-two bytes at a time, and input shorter than that by words. The dispatch gives it
 /// input of 32 bytes and more, and shorter input to the short scan, whose sixteen-byte kernel in the VEX form serves
 /// it; switching at 32 bytes was never slower than either width alone (the x86 measurement of 2026-12-19).
 #[target_feature(enable = "avx2,popcnt")]
-fn find_stop_avx2(hay: &[u8], class: &ScanClass) -> usize {
-    stops::find_stop(Avx2::new(), hay, class)
+fn find_stop_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    stops::find_stop(Avx2::new(), hay, ascii, high)
 }
 
 one_body! {
@@ -325,6 +329,16 @@ one_body! {
     /// register copies of the two-operand SSSE3 form: on an x86-64 core the sixteen-byte kernel took 7.4 ns in this
     /// form where the SSSE3 one took 9.5 ns, at 16 bytes (the x86 measurement of 2026-12-19).
     find_stop_short_avx2: "avx2,popcnt",
+    fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+        stops::find_stop_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
+one_body! {
+    /// [`find_stop_short_ssse3`] for [`find_stop_any`].
+    find_stop_any_ssse3: "ssse3",
+    /// [`find_stop_short_avx2`] for [`find_stop_any`].
+    find_stop_any_avx2: "avx2,popcnt",
     fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
         stops::find_stop_short(Sse::<Shuffle>::new(), hay, ascii, high)
     }
@@ -440,6 +454,16 @@ one_body! {
     }
 }
 
+one_body! {
+    /// [`stops_short_ssse3`] for [`stops_short`].
+    stops_any_ssse3: "ssse3",
+    /// [`stops_short_avx2`] for [`stops_short`].
+    stops_any_avx2: "avx2,popcnt",
+    fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+        stops::stops_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
 /// The mask of the bytes a class stops at among 32 to 63, with SSSE3.
 #[target_feature(enable = "ssse3")]
 fn stops_medium_ssse3(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
@@ -449,6 +473,62 @@ fn stops_medium_ssse3(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
 /// The mask of the bytes a class stops at among 32 to 63, with AVX2.
 #[target_feature(enable = "avx2,popcnt")]
 fn stops_medium_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    stops::stops_medium(Avx2::new(), hay, ascii, high)
+}
+
+/// [`stops_short_avx2`] that also copies the input to `out`, which comes without a length, so that every argument goes
+/// in a register.
+///
+/// # Safety
+///
+/// As many bytes as `hay` has can be written at `out`, and they are borrowed for this call.
+#[target_feature(enable = "avx2,popcnt")]
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+unsafe fn copy_short_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes, out: *mut u8) -> u64 {
+    // SAFETY: the caller says so.
+    let out = unsafe { slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), hay.len()) };
+    if hay.len() >= 16 {
+        sink::copy_ends::<_, 16>(out, initialised(hay));
+    } else {
+        sink::copy_short(out, initialised(hay));
+    }
+    if hay.len() < 4 {
+        stops_of_few_avx2(hay, ascii, high)
+    } else {
+        stops::stops_short(Sse::<Shuffle>::new(), hay, ascii, high)
+    }
+}
+
+/// [`stops_short_avx2`] of fewer than four bytes: one vector, and a loop only where a byte stops.
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+fn stops_of_few_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    let token = Sse::<Shuffle>::new();
+    let (Some(&first), Some(&middle), Some(&last)) = (hay.first(), hay.get(hay.len() / 2), hay.last()) else {
+        return 0;
+    };
+    // The first, the middle and the last of three bytes or fewer are all of them.
+    let word = u64::from(u32::from_le_bytes([first, middle, last, last]));
+    let word = word << 32 | word;
+    let (lo, hi) = token.tables(ascii);
+    if stops::kept(token.words(word, word), lo, hi, high).all() {
+        0
+    } else {
+        scalar::stops_of_few(hay, ascii, high)
+    }
+}
+
+/// [`stops_medium_avx2`] that also copies the input to `out`.
+///
+/// # Safety
+///
+/// As for [`copy_short_avx2`].
+#[target_feature(enable = "avx2,popcnt")]
+#[expect(unsafe_code, reason = "a kernel that writes through a pointer")]
+unsafe fn copy_medium_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes, out: *mut u8) -> u64 {
+    // SAFETY: the caller says so.
+    let out = unsafe { slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), hay.len()) };
+    sink::copy_ends::<_, 32>(out, initialised(hay));
     stops::stops_medium(Avx2::new(), hay, ascii, high)
 }
 
@@ -748,13 +828,54 @@ pub(crate) fn decode_long<M: Mode, F: Stored>(finish: F, first: usize) -> F::Ans
 #[inline(always)]
 pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
     if src.len() < 4 {
-        // They fill no vector, so they need no level of the CPU and no call.
-        return scalar::stops_of_few(src, ascii, high);
+        return stops_of_fewest(src, ascii, high);
     }
     with_avx512!(return stops_small_avx512(src, ascii, high));
     match WithAvx2::known() {
         Some(avx2) => avx2.stops_small(src, ascii, high),
         None => stops_small_elsewhere(src, ascii, high),
+    }
+}
+
+/// Copies `src`, shorter than 64 bytes, to the start of `room` and gives what [`stops_small`] gives for it, with one
+/// call. `None`, with nothing written, where `room` is shorter or the CPU is not known to run the AVX2 level.
+#[inline(always)]
+pub(crate) fn copy_small(src: &[u8], ascii: AsciiBits, high: HighBytes, room: &mut Room<'_>) -> Option<u64> {
+    if src.len() > room.len() {
+        return None;
+    }
+    let WithAvx2 = WithAvx2::known()?;
+    let out = room.start();
+    #[expect(unsafe_code, reason = "kernels that write through a pointer")]
+    // SAFETY: the CPU runs the AVX2 level. The room, borrowed here, has as many bytes as `src` from `out` on, and the
+    // kernels write initialised bytes.
+    let stops = unsafe {
+        if src.len() < 32 {
+            copy_short_avx2(src, ascii, high, out)
+        } else {
+            copy_medium_avx2(src, ascii, high, out)
+        }
+    };
+    Some(stops)
+}
+
+/// [`stops_small`] of fewer than four bytes, which fill no vector and so need no level of the CPU. Out of line, since a
+/// loop over bytes takes registers from the caller that longer input needs.
+#[inline(never)]
+fn stops_of_fewest(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    scalar::stops_of_few(src, ascii, high)
+}
+
+/// [`stops_small`] of fewer than 32 bytes for a class that no caller has as a constant.
+///
+/// Its kernels are functions of their own. Those of `stops_small` then have only callers with the class of their
+/// encoder, and where a program has one such class, the compiler builds it into them.
+pub(crate) fn stops_short(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    with_avx512!(return stops_small_avx512(src, ascii, high));
+    match level() {
+        Level::Avx2 => feature_call!(stops_any_avx2(src, ascii, high)),
+        Level::Ssse3 => feature_call!(stops_any_ssse3(src, ascii, high)),
+        Level::Sse2 => WithSse2.stops_small(src, ascii, high),
     }
 }
 
@@ -802,12 +923,25 @@ fn escape_to_vec_elsewhere(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8
 }
 
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
+///
+/// The class goes on by value. In memory it is two words, and a kernel that loads them as one vector waits until both
+/// stores are done, which costs more cycles than two vectors of the scan.
+#[inline]
 pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
     with_avx512!(return find_stop_avx512(hay, class));
+    match WithAvx2::known() {
+        Some(_) => feature_call!(find_stop_avx2(hay, class.ascii(), class.high())),
+        None => find_stop_elsewhere(hay, class.ascii(), class.high()),
+    }
+}
+
+/// [`find_stop`] at every level.
+#[inline(never)]
+fn find_stop_elsewhere(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
     match level() {
-        Level::Avx2 => feature_call!(find_stop_avx2(hay, class)),
-        Level::Ssse3 => feature_call!(find_stop_ssse3(hay, class)),
-        Level::Sse2 => feature_call!(find_stop_sse2(hay, class)),
+        Level::Avx2 => feature_call!(find_stop_avx2(hay, ascii, high)),
+        Level::Ssse3 => feature_call!(find_stop_ssse3(hay, ascii, high)),
+        Level::Sse2 => feature_call!(find_stop_sse2(hay, &ScanClass::from_ascii(ascii, high))),
     }
 }
 
@@ -822,6 +956,17 @@ pub(crate) fn find_stop_short(hay: &[u8], class: &ScanClass) -> usize {
     match WithAvx2::known() {
         Some(_) => feature_call!(find_stop_short_avx2(hay, class.ascii(), class.high())),
         None => find_stop_short_elsewhere(hay, class.ascii(), class.high()),
+    }
+}
+
+/// [`find_stop_short`] for a class that no caller has as a constant, by kernels of its own for the reason that
+/// [`stops_short`] gives.
+pub(crate) fn find_stop_any(hay: &[u8], class: &ScanClass) -> usize {
+    with_avx512!(return find_stop_avx512(hay, class));
+    match level() {
+        Level::Avx2 => feature_call!(find_stop_any_avx2(hay, class.ascii(), class.high())),
+        Level::Ssse3 => feature_call!(find_stop_any_ssse3(hay, class.ascii(), class.high())),
+        Level::Sse2 => feature_call!(find_stop_sse2(hay, class)),
     }
 }
 

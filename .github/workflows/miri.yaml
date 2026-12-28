@@ -78,7 +78,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >-
           cargo "+$NIGHTLY" miri test --all-features --lib --locked --target ${{ matrix.target }} --
-          a_run_of_escapes texts_of_changing whole_outputs no_length_starts nothing_of_the_stack
+          a_run_of_escapes texts_of_changing whole_outputs no_length_starts nothing_of_the_stack a_scan_that_copies
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
           RUSTFLAGS: --cfg pct_miri_simd -C target-feature=${{ matrix.features }}

@@ -152,6 +152,15 @@ pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 
     backend::stops_small(src, ascii, high)
 }
 
+/// Copies `src`, shorter than [`SMALL`] bytes, to the start of `room` and gives what [`stops_small`] gives for it, in
+/// one call. `None`, with nothing written, where `room` is shorter or the CPU is not known to run a kernel for that.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[expect(clippy::inline_always, reason = "as for `stops_small`")]
+#[inline(always)]
+pub(crate) fn copy_small(src: &[u8], ascii: AsciiBits, high: HighBytes, room: &mut Room<'_>) -> Option<u64> {
+    backend::copy_small(src, ascii, high, room)
+}
+
 /// Escapes the bytes of `src`, which fills `N` sixteens and has fewer than [`SMALL`] bytes, that the class of the ASCII
 /// bytes `ascii` does not pass, as `spelling` says, into `out`, and returns the length of the output, whose bytes it
 /// has all written. `stops` is what [`stops_small`] gave for `src`, not 0, and `ROOM` is [`room_for`] of `N`.
@@ -176,16 +185,27 @@ pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
     if hay.len() < SHORT {
         backend::find_stop_short(hay, class)
     } else {
-        find_stop_long(hay, class)
+        find_stop_long(hay, class.ascii(), class.high())
+    }
+}
+
+/// [`find_stop`] for a class that no caller has as a constant. The kernel for short input is another one, so that the
+/// compiler can build the class of a program with a single one into that of `find_stop`.
+#[inline(never)]
+pub(crate) fn find_stop_any(hay: &[u8], class: &ScanClass) -> usize {
+    if hay.len() < SHORT {
+        backend::find_stop_any(hay, class)
+    } else {
+        find_stop_long(hay, class.ascii(), class.high())
     }
 }
 
 /// The backend's class scan, for input of at least [`SHORT`] bytes, kept out of line for the reason
 /// [`validate_blocks`] gives. The encoder calls the class scan once per run, so an inlined kernel would cost every run
-/// between escapes its registers.
+/// between escapes its registers. The class goes by value, so that a caller whose class is a constant stores nothing.
 #[inline(never)]
-fn find_stop_long(hay: &[u8], class: &ScanClass) -> usize {
-    backend::find_stop(hay, class)
+fn find_stop_long(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
+    backend::find_stop(hay, &ScanClass::from_ascii(ascii, high))
 }
 
 /// The number of bytes of `hay` that `class` does not pass: inline below [`SHORT`] bytes, as [`find_stop`] is, so that
@@ -222,7 +242,7 @@ pub(crate) fn encode(src: &[u8], escapes: &Escapes, room: &mut Room<'_>) -> (usi
 /// [`encode`] of fewer than [`SHORT`] bytes, all of them or none.
 fn encode_short(src: &[u8], escapes: &Escapes, room: &mut Room<'_>) -> (usize, usize) {
     let (ascii, spelling) = escapes.short();
-    let stops = stops_small(src, ascii, spelling.high);
+    let stops = backend::stops_short(src, ascii, spelling.high);
     let copied = if stops == 0 {
         room.copy(0, src)
     } else {

@@ -22,7 +22,7 @@ pub(crate) fn copy_into<T: Copy>(out: &mut [T], at: usize, bytes: &[T]) -> usize
 /// Copies `bytes`, shorter than 16 bytes, into `slot`, of the same length: two words of eight, four or two bytes that
 /// overlap, or the one byte. A loop of bytes compiles to a call to `memcpy`, which costs more than this.
 #[inline]
-const fn copy_short<T: Copy>(slot: &mut [T], bytes: &[T]) {
+pub(crate) const fn copy_short<T: Copy>(slot: &mut [T], bytes: &[T]) {
     match bytes.len() {
         8.. => copy_ends::<T, 8>(slot, bytes),
         4..8 => copy_ends::<T, 4>(slot, bytes),
@@ -34,7 +34,7 @@ const fn copy_short<T: Copy>(slot: &mut [T], bytes: &[T]) {
 /// Copies the first and the last `N` of `bytes` to the same places of `slot`, of the same length: all of them where
 /// there are `N` to `2 * N`, and nothing where there are fewer.
 #[inline]
-const fn copy_ends<T: Copy, const N: usize>(slot: &mut [T], bytes: &[T]) {
+pub(crate) const fn copy_ends<T: Copy, const N: usize>(slot: &mut [T], bytes: &[T]) {
     if let (Some(&first), Some(&last)) = (bytes.first_chunk::<N>(), bytes.last_chunk::<N>()) {
         if let Some(to) = slot.first_chunk_mut::<N>() {
             *to = first;

@@ -336,6 +336,27 @@ impl<'a> Encoded<'a> {
         }
     }
 
+    /// Writes the output of the input that [`scan_short`](Encoded::scan_short) takes to `sink` by a scan that also
+    /// copies the input there. Most text needs no escape, and one call then does what a scan and a `memcpy` take two
+    /// for. `None`, with nothing written, for other input, for a sink without room for the copy, and on a CPU that is
+    /// not known to have such a scan.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[expect(clippy::inline_always, reason = "as for `scan_short`")]
+    #[inline(always)]
+    fn copy_short<S: Sink>(input: Input<'a>, position: usize, encoder: &Encoder, sink: &mut S) -> Option<Result<(), S::Full>> {
+        let rest = input.bytes().get(position..).unwrap_or_default();
+        if rest.len() >= scan::SMALL || Encoded::looks_around(encoder) {
+            return None;
+        }
+        let (ascii, spelling) = Encoded::by_byte(input, encoder);
+        #[expect(unsafe_code, reason = "the output goes to strings without a check")]
+        // SAFETY: `by_byte` keeps non-ASCII bytes for text alone, by a class that passes them, and then the rest is
+        // text, as said at the field `position`.
+        unsafe {
+            Short::copy(rest, ascii, spelling, sink)
+        }
+    }
+
     /// The scan of the input that [`scan_short`](Encoded::scan_short) leaves. The error is for input that takes the
     /// general path: the length of the run at its start that stays as it is.
     #[expect(clippy::inline_always, reason = "as for `scan_short`")]
@@ -423,7 +444,7 @@ impl<'a> Encoded<'a> {
         let set = self.encoder.set();
         let mut run = 0;
         loop {
-            run += scan::find_stop(rest.get(run..).unwrap_or_default(), scan);
+            run += scan::find_stop_any(rest.get(run..).unwrap_or_default(), scan);
             let Some(&byte) = rest.get(run) else {
                 return run;
             };
@@ -469,6 +490,10 @@ impl<'a> Encoded<'a> {
     #[expect(clippy::inline_always, reason = "see above")]
     #[inline(always)]
     fn write_pieces<S: Sink>(&self, sink: &mut S) -> Result<(), S::Full> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(done) = Encoded::copy_short(self.input, self.position, &self.encoder, sink) {
+            return done;
+        }
         if let Some(short) = Encoded::scan_short(self.input, self.position, &self.encoder) {
             return short.put(sink);
         }
@@ -728,8 +753,10 @@ const unsafe fn octets_of(text: &mut String) -> &mut Vec<u8> {
 }
 
 /// Appends `text`, shorter than [`scan::SMALL`] bytes, to `out` by a few words where there is room, since `push_str`
-/// calls `memcpy` whatever the length. Out of line, as that call would be.
+/// calls `memcpy` whatever the length. Out of line, as that call would be. The `memcpy` of common x86 systems takes
+/// less time than this (measured), so there the string keeps to `push_str`.
 #[cfg(feature = "alloc")]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline(never)]
 fn append(out: &mut String, text: &str) {
     match Sink::room(out).copy(0, text.as_bytes()) {
@@ -787,6 +814,7 @@ impl Sink for String {
         Ok(())
     }
 
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     #[inline]
     fn few(&mut self, text: &str) -> Result<(), Infallible> {
         append(self, text);

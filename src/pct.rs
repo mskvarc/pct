@@ -398,7 +398,7 @@ fn check_escaped(text: &str, set: &Set, first: usize) -> Result<(), Error> {
     let class = class.with_byte(b'%');
     let mut at = first;
     let disallowed = loop {
-        at += scan::find_stop(bytes.get(at..).unwrap_or_default(), &class);
+        at += scan::find_stop_any(bytes.get(at..).unwrap_or_default(), &class);
         if at == bytes.len() {
             break None;
         }

@@ -524,13 +524,19 @@ impl Compact for Neon {
 
 /// The position of the first byte of `hay` that `class` does not pass, or the length of `hay`.
 pub(crate) fn find_stop(hay: &[u8], class: &ScanClass) -> usize {
-    stops::find_stop(Neon::new(), hay, class)
+    stops::find_stop(Neon::new(), hay, class.ascii(), class.high())
 }
 
 /// The position of the first byte of `hay`, shorter than 32 bytes, that `class` does not pass, or the length of `hay`.
 #[inline]
 pub(crate) fn find_stop_short(hay: &[u8], class: &ScanClass) -> usize {
     stops::find_stop_short(Neon::new(), hay, class.ascii(), class.high())
+}
+
+/// [`find_stop_short`] for a class that no caller has as a constant.
+#[inline]
+pub(crate) fn find_stop_any(hay: &[u8], class: &ScanClass) -> usize {
+    find_stop_short(hay, class)
 }
 
 /// The number of bytes of `hay` that `class` does not pass.
@@ -557,7 +563,7 @@ pub(crate) fn stops_small(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 
 
 /// [`stops_small`] of fewer than 32 bytes.
 #[inline]
-fn stops_short(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+pub(crate) fn stops_short(src: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
     stops::stops_short(Neon::new(), src, ascii, high)
 }
 

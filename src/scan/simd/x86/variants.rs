@@ -72,8 +72,8 @@ pub(crate) fn variants() -> Variants {
     let avx2 = std::is_x86_feature_detected!("avx2") && popcnt;
     let find_stops: [(&str, bool, FindStop); 3] = [
         ("sse2", true, |hay, class| feature_call!(find_stop_sse2(hay, class))),
-        ("ssse3", ssse3, |hay, class| feature_call!(find_stop_ssse3(hay, class))),
-        ("avx2", avx2, |hay, class| feature_call!(find_stop_avx2(hay, class))),
+        ("ssse3", ssse3, |hay, class| feature_call!(find_stop_ssse3(hay, class.ascii(), class.high()))),
+        ("avx2", avx2, |hay, class| feature_call!(find_stop_avx2(hay, class.ascii(), class.high()))),
     ];
     let find_stop_shorts: [(&str, bool, FindStop); 3] = [
         ("ssse3", ssse3, |hay, class| {
