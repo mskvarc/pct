@@ -14,7 +14,7 @@ use crate::{
         scalar,
         simd::{
             encoder::escape_fewest,
-            load::two_words,
+            load::{one_word, two_words},
             vector::Vector,
             x86::{
                 baseline::{
@@ -22,9 +22,8 @@ use crate::{
                     class::{Tested, stops_small},
                     copy,
                     copy_piece,
-                    one_word,
                 },
-                vector::{Baseline, Sse},
+                sse::{Baseline, Sse},
             },
         },
         written,

@@ -1,7 +1,7 @@
 //! Input shorter than [`scan::SMALL`] bytes with what its scan has found, from which the whole output is built at once.
 
 use crate::{
-    encoder::encoded::Sink,
+    encoder::encoded::sink::Sink,
     scan::{self, AsciiBits, HighBytes, Slot, Spelling},
 };
 #[cfg(feature = "alloc")]

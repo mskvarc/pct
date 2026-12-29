@@ -15,8 +15,7 @@ use memchr::{memchr, memchr2};
 
 /// Inputs up to this length are searched inline, sixteen bytes at a time, with no call; longer ones go to `memchr`,
 /// whose wide loop then pays for its call. Entering `memchr` costs more than a few chunks: on x86-64 it took 10.4 ns
-/// for 16 bytes where a vector compare took 3.8 ns (the x86 measurement of 2026-12-19), and URLs and their components
-/// are mostly shorter than this.
+/// for 16 bytes where a vector compare took 3.8 ns, and URLs and their components are mostly shorter than this.
 const INLINE: usize = 160;
 
 /// The positions in `chunk` of the bytes equal to `needle`, as one bit each, folded over every byte rather than

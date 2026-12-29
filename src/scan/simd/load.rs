@@ -21,6 +21,16 @@ pub(super) fn two_fours<V: Words>(token: V, bytes: &[u8]) -> Option<V> {
     Some(token.words(word, word))
 }
 
+/// Input of four to eight bytes in order in one word, with zeros past its end: the last four moved to where the first
+/// four end. `None` for any other length.
+#[inline(always)]
+pub(super) fn one_word(src: &[u8]) -> Option<u64> {
+    match (src.len(), src.first_chunk::<4>(), src.last_chunk::<4>()) {
+        (4..=8, Some(first), Some(last)) => Some(u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (src.len() - 4))),
+        _ => None,
+    }
+}
+
 /// Input of four to fifteen bytes as one vector of four words of four bytes, in which every byte of it is: from eight
 /// bytes on the vector of [`two_eights`], and for fewer the first four bytes twice and then the last four twice. `None`
 /// for other lengths.

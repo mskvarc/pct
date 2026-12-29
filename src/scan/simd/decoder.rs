@@ -47,9 +47,9 @@ pub(crate) trait Stored: Finish {
     /// Nothing past such an output is written, where eight lanes are stored whole however few of them are kept. And such
     /// an output is often read back at once. The two halves of a single vector are therefore joined in a register and
     /// stored once, since a load that spans two stores waits for both to reach the cache: a caller that compares an
-    /// output of up to eight bytes, one load, took 1.11 to 1.17 times the time with two stores, and longer ones the same
-    /// (the x86 measurement of 2026-12-22). A new vector gets the two stores, which are fewer steps, and the return from
-    /// the allocator hides the wait.
+    /// output of up to eight bytes, one load, took 1.11 to 1.17 times the time with two stores on x86-64, and longer
+    /// ones the same. A new vector gets the two stores, which are fewer steps, and the return from the allocator hides
+    /// the wait.
     const IN_SLICE: bool;
 }
 

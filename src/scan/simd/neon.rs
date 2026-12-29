@@ -625,7 +625,7 @@ pub(crate) fn surely_valid(bytes: &[u8]) -> bool {
 /// Checks that every `%` of `bytes`, at most 32 of them, starts an escape.
 ///
 /// Out of line: inlined at both call sites of the validation, it doubled that function, and 8 bytes took 1.05 to 1.11
-/// times as long on an Apple M3 Max (the measurement of 2026-12-20).
+/// times as long on an Apple M3 Max.
 #[inline(never)]
 pub(crate) fn validate_short(bytes: &[u8]) -> Result<(), usize> {
     validator::validate_short(Neon::new(), bytes)

@@ -16,6 +16,7 @@ use core::{mem::MaybeUninit, ptr};
 pub(super) mod class;
 pub(super) mod decode;
 pub(super) mod encode;
+mod vector;
 
 /// The bytes that the kernels of long input take a step.
 const BLOCK: usize = 64;
@@ -52,15 +53,5 @@ const unsafe fn copy_piece<const N: usize>(from: *const u8, to: *mut u8) {
     // SAFETY: the caller's promise is the same, and bytes need no alignment.
     unsafe {
         ptr::copy_nonoverlapping(from, to, N);
-    }
-}
-
-/// Input of four to eight bytes in order in one word, with zeros past its end: the last four moved to where the first
-/// four end. `None` for any other length.
-#[inline(always)]
-fn one_word(src: &[u8]) -> Option<u64> {
-    match (src.len(), src.first_chunk::<4>(), src.last_chunk::<4>()) {
-        (4..=8, Some(first), Some(last)) => Some(u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (src.len() - 4))),
-        _ => None,
     }
 }

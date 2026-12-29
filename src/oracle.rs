@@ -1,13 +1,16 @@
 //! The specification algorithms transcribed as directly as possible, with no regard for speed, as the reference the
 //! fast paths are tested and fuzzed against.
 //!
-//! Nothing here calls the code it checks. The oracle reads the values it is given through their accessors (the bitmap
-//! and the non-ASCII policy of a `Set`, the policies of an `Encoder` and a `Normalizer`) and decides membership with
-//! its own test and its own RFC 3987 ranges. Two dependencies of the crate do part of the work, as they do for the
+//! Nothing in this file calls the code it checks. The oracle reads the values it is given through their accessors (the
+//! bitmap and the non-ASCII policy of a `Set`, the policies of an `Encoder` and a `Normalizer`) and decides membership
+//! with its own test and its own RFC 3987 ranges. Two dependencies of the crate do part of the work, as they do for the
 //! crate: `endonym` checks language tags in `ext_value` and `initial_section`, since RFC 5646 is `endonym`'s to test,
 //! and `encoding_rs` supplies the charset tables of `decode_any_charset` and of the encoders the tests give
-//! `form_serialize`, around which the oracle applies the documented rules itself.
+//! `form_serialize`, around which the oracle applies the documented rules itself. The module `adapters` runs the crate
+//! and gives its answers in the types of the oracle.
 
+#[cfg(feature = "rfc8187")]
+pub(crate) mod adapters;
 #[cfg(test)]
 mod properties;
 

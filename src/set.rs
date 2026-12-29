@@ -337,7 +337,7 @@ impl Set {
 
     /// [`decodable_at`](Set::decodable_at) for a valid escape at `bytes[at]` that the caller has already read as
     /// `octet`, so that its digits are not read twice. Inlined, the normalizer's check of a URL took 4,646 instructions
-    /// where a call that read the digits again took 5,412 (x86-64, the measurement of 2026-12-20).
+    /// where a call that read the digits again took 5,412, on x86-64.
     #[inline]
     pub(crate) fn decodable(&self, octet: u8, bytes: &[u8], at: usize) -> Option<(char, usize)> {
         if octet.is_ascii() {

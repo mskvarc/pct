@@ -9,8 +9,7 @@ use core::mem::MaybeUninit;
 ///
 /// It does not depend on the output's length, so the allocator runs beside the decoding rather than after it, and
 /// allocators round a size up to a multiple of sixteen in any case. The one of macOS takes 13.1 to 14.3 ns for 17 to 48
-/// bytes, and 11.6 ns for 49 to 256, on an Apple M3 Max (the measurement of 2026-12-22), so Apple systems get 64 bytes
-/// for those sizes.
+/// bytes, and 11.6 ns for 49 to 256, on an Apple M3 Max, so Apple systems get 64 bytes for those sizes.
 const fn capacity(copied: usize) -> usize {
     if cfg!(target_vendor = "apple") && copied > 16 && copied < 64 {
         64

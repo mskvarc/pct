@@ -14,11 +14,11 @@ use crate::{
         scalar,
         simd::{
             decoder::Stored,
-            load::two_words,
+            load::{one_word, two_words},
             vector::Vector,
             x86::{
-                baseline::{BLOCK, copy, one_word},
-                vector::{Baseline, Sse},
+                baseline::{BLOCK, copy},
+                sse::{Baseline, Sse},
             },
         },
         written,

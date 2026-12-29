@@ -1,10 +1,6 @@
 //! Every fast path against the oracle and the algebraic properties of the API, on inputs biased towards `%`, hex
 //! digits, delimiters and multi-byte UTF-8.
 
-#[cfg(feature = "rfc2231")]
-use crate::rfc2231::{self, Assembler, Limits, Param, ParamError};
-#[cfg(feature = "rfc8187")]
-use crate::rfc8187::{self, DecodeError, ExtValue, KnownCharset, ParseOptions};
 use crate::{
     AsciiCase,
     DecodedKey,
@@ -29,6 +25,16 @@ use crate::{
     rfc8141,
     rfc9651,
     whatwg,
+};
+#[cfg(feature = "rfc2231")]
+use crate::{
+    oracle::adapters::{assemble, param_decodings},
+    rfc2231::{self, Assembler, Limits},
+};
+#[cfg(feature = "rfc8187")]
+use crate::{
+    oracle::adapters::{ext_decodings, ext_parts, leniencies, parse_options},
+    rfc8187::{self, ExtValue, ParseOptions},
 };
 use core::hash::{Hash, Hasher};
 #[cfg(feature = "encoding_rs")]
@@ -334,111 +340,6 @@ fn ext_value_candidate() -> impl Strategy<Value = String> {
         )
             .prop_map(|(prefix, text)| format!("{prefix}{text}")),
     ]
-}
-
-/// The leniencies that bits 0 to 3 of `bits` turn on.
-#[cfg(feature = "rfc8187")]
-const fn leniencies(bits: u8) -> oracle::Leniencies {
-    oracle::Leniencies {
-        quoted: bits & 1 != 0,
-        empty_charset: bits & 2 != 0,
-        attribute_chars: bits & 4 != 0,
-        malformed_language: bits & 8 != 0,
-    }
-}
-
-/// The options with `leniencies` turned on, each through its setter.
-#[cfg(feature = "rfc8187")]
-const fn parse_options(leniencies: oracle::Leniencies) -> ParseOptions {
-    let mut options = ParseOptions::new();
-    if leniencies.quoted {
-        options = options.allow_quoted();
-    }
-    if leniencies.empty_charset {
-        options = options.allow_empty_charset();
-    }
-    if leniencies.attribute_chars {
-        options = options.allow_rfc2231_attribute_chars();
-    }
-    if leniencies.malformed_language {
-        options = options.allow_malformed_language();
-    }
-    options
-}
-
-/// The parts of an extended value, as the oracle gives them.
-#[cfg(feature = "rfc8187")]
-fn ext_parts<S: AsRef<str>>(value: &ExtValue<S>) -> oracle::ExtParts {
-    oracle::ExtParts {
-        charset: value.charset().as_str().to_string(),
-        language_raw: value.language_raw().map(String::from),
-        language: value.language().map(|language| language.as_str().to_string()),
-        octets: value.octets().into_owned(),
-    }
-}
-
-/// A decoding as the oracle gives it.
-#[cfg(feature = "rfc8187")]
-fn decoded(result: Result<Cow<'_, str>, DecodeError>) -> oracle::Decoded {
-    result.map(Cow::into_owned).map_err(|error| (error.kind(), error.index()))
-}
-
-/// The known charsets, in the order of [`oracle::Decodings::known`].
-#[cfg(feature = "rfc8187")]
-const KNOWN: [KnownCharset; 3] = [KnownCharset::Utf8, KnownCharset::UsAscii, KnownCharset::Iso8859_1];
-
-/// Every decoding of the extended value `value`.
-#[cfg(feature = "rfc8187")]
-fn ext_decodings<S: AsRef<str>>(value: &ExtValue<S>) -> oracle::Decodings {
-    oracle::Decodings {
-        strict: decoded(value.decode()),
-        lossy: decoded(value.decode_lossy()),
-        known: KNOWN.map(|charset| decoded(value.decode_as(charset))),
-        #[cfg(feature = "encoding_rs")]
-        any: decoded(value.decode_any_charset()),
-    }
-}
-
-/// Every decoding of the RFC 2231 parameter `param`.
-#[cfg(feature = "rfc2231")]
-fn param_decodings(param: &Param<'_>) -> oracle::Decodings {
-    oracle::Decodings {
-        strict: decoded(param.decode()),
-        lossy: decoded(param.decode_lossy()),
-        known: KNOWN.map(|charset| decoded(param.decode_as(charset))),
-        #[cfg(feature = "encoding_rs")]
-        any: decoded(param.decode_any_charset()),
-    }
-}
-
-/// The parameter `param` as the oracle assembles it, or its error with the attribute in lower case, after checking its
-/// decodings against the oracle.
-#[cfg(feature = "rfc2231")]
-fn assembled(param: Result<Param<'_>, ParamError<'_>>) -> Result<oracle::Assembled, oracle::Unassembled> {
-    match param {
-        Ok(param) => {
-            assert_eq!(
-                param_decodings(&param),
-                oracle::decodings(param.charset().map(|charset| charset.as_str()), param.octets())
-            );
-            Ok(oracle::Assembled {
-                attribute: param.attribute().to_string(),
-                charset: param.charset().map(|charset| charset.as_str().to_string()),
-                language: param.language_raw().map(String::from),
-                octets: param.octets().to_vec(),
-            })
-        }
-        Err(error) => Err((error.attribute().to_ascii_lowercase(), error.section(), error.kind())),
-    }
-}
-
-/// The parameters `params` pushed in order to an assembler with the limits `max_params` and `max_sections`: whether
-/// each push is taken, and the assembled parameters.
-#[cfg(feature = "rfc2231")]
-fn assemble(params: &[(&str, &str)], max_params: usize, max_sections: u32) -> oracle::Assembly {
-    let mut assembler = Assembler::with_limits(Limits::new().with_max_params(max_params).with_max_sections(max_sections));
-    let pushes = params.iter().map(|(name, value)| assembler.push(name, value).is_ok()).collect();
-    (pushes, assembler.finish().map(assembled).collect())
 }
 
 /// Parameter names around a few attributes in mixed case: extended, numbered, and numbered and extended, and one time in

@@ -14,7 +14,7 @@ use crate::scan::{
     simd::{
         load::two_words,
         vector::Vector,
-        x86::vector::{Baseline, Sse},
+        x86::sse::{Baseline, Sse},
     },
 };
 
@@ -35,14 +35,14 @@ const TILDE: u64 = 1 << (b'~' - 64);
 
 /// What the compares of [`Lanes::usual`] take to find `-`, `.`, `_` and `~`, or to find none of them.
 #[repr(C, align(16))]
-pub(in crate::scan::simd::x86) struct Marks {
+pub(super) struct Marks {
     /// The byte below `-` where `-` and `.` are at the top of the signed bytes, or the highest one, above which is
     /// none.
-    pub(in crate::scan::simd::x86) below_dots: [u8; 16],
+    pub(super) below_dots: [u8; 16],
     /// `_`, or a letter.
-    pub(in crate::scan::simd::x86) underscore: [u8; 16],
+    pub(super) underscore: [u8; 16],
     /// `~`, or a letter.
-    pub(in crate::scan::simd::x86) tilde: [u8; 16],
+    pub(super) tilde: [u8; 16],
 }
 
 /// For a class that passes `-`, `.`, `_` and `~`.

@@ -13,7 +13,7 @@
 //! The AVX2 level also takes POPCNT, which every AVX2 CPU has and which `avx2` does not enable: without it `count_ones`
 //! compiles to about twenty instructions, and the stop count of [`count_stops`] runs one per chunk. At the SSSE3 level
 //! only the stop count takes POPCNT, where the CPU has it, since Core 2 has SSSE3 without POPCNT and no other kernel of
-//! that level gains from it (the x86 measurement of 2026-12-20).
+//! that level gained from it when measured.
 //!
 //! Every `feature_call!` here calls a function of a level the CPU has: an arm of `match level()` calls those of the
 //! level that [`level`] returned, which was detected or which the target enables, and what [`WithAvx2::known`] gives
@@ -80,12 +80,13 @@ macro_rules! one_body {
     };
 }
 
+mod avx2;
 #[cfg(all(target_arch = "x86_64", pct_avx512, feature = "std"))]
 mod avx512;
 mod baseline;
+mod sse;
 #[cfg(any(test, pct_fuzzing))]
 mod variants;
-mod vector;
 
 #[cfg(feature = "alloc")]
 pub(crate) use crate::scan::simd::split::{Splitter, take_sequence};
@@ -109,7 +110,10 @@ use crate::scan::{
         validator,
         vector::{Lookup as _, Vector as _, Words as _},
         wide::Pair,
-        x86::vector::{Avx2, Baseline, Shuffle, Sse},
+        x86::{
+            avx2::Avx2,
+            sse::{Baseline, Shuffle, Sse},
+        },
     },
     sink,
 };
@@ -322,7 +326,7 @@ fn find_stop_ssse3(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
 
 /// The class scan, with AVX2: thirty-two bytes at a time, and input shorter than that by words. The dispatch gives it
 /// input of 32 bytes and more, and shorter input to the short scan, whose sixteen-byte kernel in the VEX form serves
-/// it; switching at 32 bytes was never slower than either width alone (the x86 measurement of 2026-12-19).
+/// it; switching at 32 bytes was never slower than either width alone when measured.
 #[target_feature(enable = "avx2,popcnt")]
 fn find_stop_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
     stops::find_stop(Avx2::new(), hay, ascii, high)
@@ -333,7 +337,7 @@ one_body! {
     find_stop_short_ssse3: "ssse3",
     /// The class scan of fewer than 32 bytes, with the SSSE3 shuffle in the VEX form that AVX2 brings, which saves the
     /// register copies of the two-operand SSSE3 form: on an x86-64 core the sixteen-byte kernel took 7.4 ns in this
-    /// form where the SSSE3 one took 9.5 ns, at 16 bytes (the x86 measurement of 2026-12-19).
+    /// form where the SSSE3 one took 9.5 ns, at 16 bytes.
     find_stop_short_avx2: "avx2,popcnt",
     fn(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> usize {
         stops::find_stop_short(Sse::<Shuffle>::new(), hay, ascii, high)

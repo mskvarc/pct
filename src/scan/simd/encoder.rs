@@ -25,7 +25,7 @@ use crate::{
         room::{Room, Slot},
         room_for,
         simd::{
-            load::vectors,
+            load::{one_word, vectors},
             vector::{Expand, Words},
             wide::{STEP, Wide, low_half},
         },
@@ -306,16 +306,6 @@ unsafe fn escape_sixteens<V: Wide, const N: usize>(token: V, src: &[u8], stops: 
         len += more;
     }
     Some(len.saturating_sub(16 * N - src.len()))
-}
-
-/// Input of four to eight bytes in order in one word, with zeros past its end: the last four moved to where the first
-/// four end. `None` for any other length.
-#[inline(always)]
-fn one_word(src: &[u8]) -> Option<u64> {
-    match (src.len(), src.first_chunk::<4>(), src.last_chunk::<4>()) {
-        (4..=8, Some(first), Some(last)) => Some(u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (src.len() - 4))),
-        _ => None,
-    }
 }
 
 /// Escapes the bytes of `src`, which fills `N` sixteens, that `stops` marks, as `spelling` says, into `out`, and
