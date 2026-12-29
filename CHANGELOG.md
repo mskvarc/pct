@@ -19,10 +19,13 @@
 - **pct:** check members and escapes apart
 - **scan:** work 32 bytes a step, in place
 
+#### 🔧 Refactor
+
+- split large files and share duplicated helpers
+
 #### 📚 Documentation
 
 - rewrite the readme and add three reference pages
-- renew the benchmarks
 - add benchmarks beside other libraries
 
 ## [5.1.0](https://github.com/mskvarc/pct/compare/v5.0.1...v5.1.0) - 2026-12-26
