@@ -107,6 +107,17 @@ pub const fn is_bidi_format(c: char) -> bool {
 ///     "/r%C3%A9sum%C3%A9?q=%E6%97%A5%E6%9C%AC"
 /// );
 /// ```
+///
+/// `iri` is not checked. An IRI cannot hold a space, `<`, `>`, `"`, `{`, `}`, `|`, `\`, `^` or `` ` ``, and section
+/// 3.1 says that a conversion which finds one and does not escape it should fail. Here it stays in the output, so check
+/// each component of untrusted text with [`Pct::new_in`] first:
+///
+/// ```
+/// use pct::{Pct, rfc3987};
+///
+/// assert_eq!(rfc3987::to_uri("/a b"), "/a b");
+/// assert!(Pct::new_in("/a b", &rfc3987::IPATH).is_err());
+/// ```
 #[cfg(feature = "alloc")]
 #[must_use]
 pub fn to_uri(iri: &str) -> Cow<'_, str> {

@@ -34,11 +34,11 @@ Open an issue first for new functionality, a new public item, a new dependency o
 
 ## Setting Up
 
-The stable toolchain is pinned in `rust-toolchain.toml`, and `rustup` installs it on first use. Formatting, the docs.rs build of the docs, Miri and the fuzz targets run on the nightly that `fuzz/rust-toolchain.toml` pins, because `rustfmt.toml` uses unstable options and docs.rs builds with `--cfg docsrs`. The MSRV check needs Rust 1.89, the `rust-version` in `Cargo.toml`. The `no_std` check needs the `thumbv7em-none-eabi` target, and the WebAssembly tests need `wasm32-wasip1` and wasmtime. The other checks need the tools on the last line.
+The stable toolchain is pinned in `rust-toolchain.toml`, and `rustup` installs it on first use. Formatting, the docs.rs build of the docs, Miri and the fuzz targets run on the nightly that `fuzz/rust-toolchain.toml` pins, because `rustfmt.toml` uses unstable options and docs.rs builds with `--cfg docsrs`. The MSRV check needs Rust 1.89.0, the `rust-version` in `Cargo.toml`. The `no_std` check needs the `thumbv7em-none-eabi` target, and the WebAssembly tests need `wasm32-wasip1` and wasmtime. The other checks need the tools on the last line.
 
 ```sh
 rustup toolchain install nightly-2026-09-25 --profile minimal --component rustfmt,clippy,miri,rust-src
-rustup toolchain install 1.89 --profile minimal
+rustup toolchain install 1.89.0 --profile minimal
 rustup target add thumbv7em-none-eabi wasm32-wasip1
 cargo install --locked taplo-cli cargo-deny cargo-machete cargo-hack cargo-semver-checks cargo-fuzz wasmtime-cli
 ```
@@ -57,13 +57,14 @@ Each check below runs in CI and must pass with no warnings. The commands use the
 | Clippy per build | `cargo clippy --no-default-features --lib --tests --locked -- -D warnings`, then with `--features alloc` and with `--features serde`; with `--all-features --lib --tests` under `RUSTFLAGS="--cfg pct_force_scalar"`; with `--all-features --lib` under `RUSTFLAGS="--cfg pct_fuzzing"`; and with `--all-features --lib --tests --target wasm32-wasip1` under `RUSTFLAGS="-C target-feature=+simd128"` |
 | Fuzz targets | `RUSTFLAGS="--cfg pct_fuzzing" cargo +nightly-2026-09-25 clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings`, under a copy of the crate's lints |
 | Tests | `cargo test --all-features --locked`, once more under `RUSTFLAGS="--cfg pct_force_scalar"`; `cargo test --no-default-features --lib --locked`; and `cargo test --no-default-features --features serde --lib --locked` |
+| Examples | `cargo run --all-features --locked --example NAME` for each file in `examples/` |
 | WebAssembly | `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir /" cargo test --all-features --lib --tests --target wasm32-wasip1 --locked`, with and without `RUSTFLAGS="-C target-feature=+simd128"` |
 | Miri | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly-2026-09-25 miri test --all-features --lib --locked`, which took 43 minutes on an Apple M3 Max; CI runs it in three parts on AArch64, since `encoding_rs` needs inline assembly on x86-64 that Miri does not run |
 | Miri on the kernels | the same with `--target x86_64-unknown-linux-gnu -- a_run_of_escapes texts_of_changing whole_outputs no_length_starts nothing_of_the_stack a_scan_that_copies` under `RUSTFLAGS="--cfg pct_miri_simd -C target-feature=+avx2,+popcnt"`, which runs the x86 kernels in place of the portable loops, and again with `+ssse3` and with `+sse2`; without a C compiler for the target, set `CC_x86_64_unknown_linux_gnu=clang` and `CFLAGS_x86_64_unknown_linux_gnu=--target=x86_64-unknown-linux-gnu` |
 | `no_std` | `cargo build --no-default-features --target thumbv7em-none-eabi --locked`, and again with `--features alloc` |
-| MSRV | `cargo +1.89 check --all-features --lib --locked` |
+| MSRV | `cargo +1.89.0 check --all-features --lib --locked` |
 | Feature powerset | `cargo hack check --feature-powerset --no-dev-deps` |
-| Rustdoc | `RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly-2026-09-25 doc --all-features --no-deps --locked` |
+| Rustdoc | `RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly-2026-09-25 doc --all-features --no-deps --locked -Zunstable-options -Zrustdoc-scrape-examples` |
 | SemVer | `cargo semver-checks check-release --all-features` |
 | Licences, advisories, bans and sources | `cargo deny check` |
 | Unused dependencies | `cargo machete --with-metadata` |

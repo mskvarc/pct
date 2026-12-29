@@ -56,6 +56,14 @@ jobs:
       - run: cargo test --all-features --locked
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
+      # `cargo test` only builds the examples. They check their results with assertions, so they have to run.
+      - name: Run the examples
+        run: |
+          for example in examples/*.rs; do
+            cargo run --all-features --locked --example "$(basename "$example" .rs)"
+          done
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
       # No features, the build every no_std caller starts from, and serde without alloc.
       - run: cargo test --no-default-features --lib --locked
       - run: cargo test --no-default-features --features serde --lib --locked

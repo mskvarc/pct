@@ -3,7 +3,7 @@ name = "pct"
 version = "5.1.0"
 authors = ["Matej Škvarč <matej@skvarc.com>"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mskvarc/pct"
 documentation = "https://docs.rs/pct"
@@ -17,6 +17,8 @@ autobenches = false
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+# Shows the lines of `examples/` that use an item below its documentation.
+cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 
 # Only `benches/speed.rs` uses these, and `cargo machete --with-metadata` does not count the bench target.
 [package.metadata.cargo-machete]
@@ -100,8 +102,14 @@ name = "url_corpus"
 required-features = ["serde", "std"]
 
 [[example]]
-name = "content_disposition"
+name = "download_name"
+required-features = ["rfc8187"]
+
+[[example]]
+name = "email_attachment"
 required-features = ["rfc2231"]
+# In a crate with dev-dependencies, one example has to ask for this, and then rustdoc shows all of them.
+doc-scrape-examples = true
 
 [[bench]]
 name = "speed"

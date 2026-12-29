@@ -32,4 +32,5 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo "+$NIGHTLY" doc --all-features --no-deps --locked
+      # The `-Z` flags are those of `package.metadata.docs.rs`, which show the examples next to the items they use.
+      - run: cargo "+$NIGHTLY" doc --all-features --no-deps --locked -Zunstable-options -Zrustdoc-scrape-examples

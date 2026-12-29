@@ -90,9 +90,9 @@ jobs:
       # Must match `rust-version` in Cargo.toml.
       - name: Install the msrv toolchain and the no_std target
         run: |
-          rustup toolchain install 1.89 --profile minimal
+          rustup toolchain install 1.89.0 --profile minimal
           rustup target add thumbv7em-none-eabi
-      - run: cargo +1.89 check --all-features --lib --locked
+      - run: cargo +1.89.0 check --all-features --lib --locked
       - run: cargo build --no-default-features --features alloc --target thumbv7em-none-eabi --locked
       # Builds the package from its tarball, as publish would.
       - name: Package and build the crate

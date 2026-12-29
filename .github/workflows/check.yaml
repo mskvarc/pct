@@ -43,5 +43,5 @@ jobs:
       - run: cargo build --no-default-features --features alloc --target thumbv7em-none-eabi --locked
       # Must match `rust-version` in Cargo.toml.
       - name: Install the msrv toolchain
-        run: rustup toolchain install 1.89 --profile minimal
-      - run: cargo +1.89 check --all-features --lib --locked
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 check --all-features --lib --locked
