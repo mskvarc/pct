@@ -1,5 +1,30 @@
 # Changelog
 
+## [5.1.1](https://github.com/mskvarc/pct/compare/v5.1.0...v5.1.1) - 2026-12-29
+
+### Changes
+
+#### ⚡ Performance
+
+- **scan:** drop a length branch for 4 to 15 bytes on x86
+- **encode:** load the lengths of escapes on their own
+- **decode:** keep one compare for a percent sign
+- **scan:** test a single byte without a vector
+- **decode:** keep the sse2 decoders out of line
+- **form:** hand plain fields to serde directly
+- **scan:** scan and copy short text in one call
+- **scan:** scan and write by vectors on sse2
+- **pct:** read plain and short text once
+- **form:** chain the pairs of a name by one sort
+- **pct:** check members and escapes apart
+- **scan:** work 32 bytes a step, in place
+
+#### 📚 Documentation
+
+- rewrite the readme and add three reference pages
+- renew the benchmarks
+- add benchmarks beside other libraries
+
 ## [5.1.0](https://github.com/mskvarc/pct/compare/v5.0.1...v5.1.0) - 2026-12-26
 
 ### Highlights
