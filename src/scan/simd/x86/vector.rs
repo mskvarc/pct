@@ -551,6 +551,8 @@ fn percents(index: Sse<Shuffle>) -> Sse<Shuffle> {
 unsafe fn spell_merged(merged: Sse<Shuffle>, kept: u8, out: *mut u8) -> usize {
     #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
     let entry = &EIGHTS.0[usize::from(kept)];
+    // First, as in [`spell_eight`].
+    let len = eight_len(entry);
     let [front, back] = entry;
     let (front, back) = (merged.load(front), merged.load(back));
     // SAFETY: the caller has 32 writable bytes from `out` on.
@@ -561,7 +563,7 @@ unsafe fn spell_merged(merged: Sse<Shuffle>, kept: u8, out: *mut u8) -> usize {
     unsafe {
         merged.pick(back).or(percents(back)).store_at(out.add(16));
     }
-    eight_len(entry)
+    len
 }
 
 /// Writes the output of `N` groups of four bytes to `out` in order and returns its length. Each of `fours` holds four
@@ -577,13 +579,15 @@ unsafe fn spell_fours<const N: usize>(fours: [Sse<Shuffle>; N], masks: [u8; N], 
     for (four, mask) in fours.into_iter().zip(masks) {
         #[expect(clippy::indexing_slicing, reason = "four bits index one of the sixteen entries")]
         let order = &FOURS.0[usize::from(mask & 0x0F)];
+        // First, as in [`spell_eight`].
+        let more = four_len(order);
         let spelled = four.pick(four.load(order));
         // SAFETY: the caller has room for 32 bytes from where the output of the last eight bytes starts. These four are
         // before those or among them, and in the latter case start at most twelve bytes further on.
         unsafe {
             spelled.store_at(out.add(len));
         }
-        len += four_len(order);
+        len += more;
     }
     len
 }
@@ -1064,6 +1068,8 @@ impl Wide for Avx2 {
         for (eight, mask) in eights.into_iter().zip(kept.to_le_bytes()) {
             #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
             let entry = &EIGHTS.0[usize::from(mask)];
+            // First, as in [`spell_eight`].
+            let more = eight_len(entry);
             let order = self.load_pair(entry);
             let spelled = Avx2(vector_op!(_mm256_or_si256(
                 _mm256_shuffle_epi8(eight, order.0),
@@ -1074,7 +1080,7 @@ impl Wide for Avx2 {
             unsafe {
                 Wide::store(spelled, out.add(len));
             }
-            len += eight_len(entry);
+            len += more;
         }
         len
     }
@@ -1439,6 +1445,9 @@ unsafe fn spell_eight(eight: Avx2, kept: u8, out: *mut u8) -> usize {
     #[expect(clippy::indexing_slicing, reason = "a byte indexes one of the 256 entries")]
     let order = &PAIRS_OF_FOURS.0[usize::from(kept)];
     let [first, both] = order;
+    // The lengths are read before the vector that holds them too. Behind it the compiler takes them from the vector, and
+    // that move is slower than a load and holds up where the next output goes.
+    let (first_len, len) = (four_len(first), four_len(both));
     let spelled = Avx2(vector_op!(_mm256_shuffle_epi8(eight.0, eight.load_pair(order).0)));
     // SAFETY: the caller has 32 writable bytes from `out` on.
     unsafe {
@@ -1447,9 +1456,9 @@ unsafe fn spell_eight(eight: Avx2, kept: u8, out: *mut u8) -> usize {
     // SAFETY: the output of the first four bytes has at most twelve, and the caller has 32 writable bytes from `out`
     // on.
     unsafe {
-        spelled.sixteen(1).store_at(out.add(four_len(first)));
+        spelled.sixteen(1).store_at(out.add(first_len));
     }
-    four_len(both)
+    len
 }
 
 impl Avx2 {
