@@ -468,11 +468,11 @@ fn short_and_unchanged<M: Mode>(bytes: &[u8]) -> bool {
 /// so. Without room for the output, what it then holds is unspecified.
 #[inline]
 pub(crate) fn decode_into<M: Mode, const WHOLE: bool>(bytes: &[u8], out: Room<'_>) -> Filled {
-    let answer = Slice::<WHOLE>::new(bytes, out);
     // What answers for input that nothing changes comes before anything that only a change needs.
     if short_and_unchanged::<M>(bytes) {
-        return answer.unchanged();
+        return Slice::<WHOLE>::new(bytes, out).unchanged();
     }
+    let answer = Slice::<WHOLE>::new(bytes, out);
     if bytes.len() < SMALL {
         return backend::decode_small::<M, _>(answer);
     }

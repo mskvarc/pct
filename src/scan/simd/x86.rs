@@ -279,13 +279,19 @@ fn escape_to_vec_sse2(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
 }
 
 /// The decoding of input of at most `COPY` bytes and fewer than 64, with SSE2. `TWICE` is twice `COPY`.
+///
+/// Out of line, as the functions of the other levels are because of their features. The target enables this one, so
+/// that the kernel would otherwise become a part of every caller, where its registers and its stack cost short text
+/// that nothing changes.
 #[target_feature(enable = "sse2")]
+#[inline(never)]
 fn decode_small_sse2<M: Mode, F: Stored, const COPY: usize, const TWICE: usize>(finish: F) -> F::Answer {
     baseline::decode::decode_small::<M, F, COPY, TWICE>(Sse::<Baseline>::new(), finish)
 }
 
-/// The decoding of input of 64 bytes or more, with SSE2.
+/// The decoding of input of 64 bytes or more, with SSE2, out of line as [`decode_small_sse2`] is.
 #[target_feature(enable = "sse2")]
+#[inline(never)]
 fn decode_long_sse2<M: Mode, F: Stored>(finish: F, first: usize) -> F::Answer {
     #[expect(unsafe_code, reason = "a vector takes the length that the decoder gives")]
     // SAFETY: the decoder gives the length of the output that it has written from the start of the room on.
