@@ -82,6 +82,7 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
           RUSTFLAGS: --cfg pct_miri_simd -C target-feature=${{ matrix.features }}
-          # A development dependency compiles C, which nothing links here.
+          # A development dependency compiles C, which nothing links here. The runner has no 32-bit C headers, and with
+          # `-ffreestanding` clang takes its own.
           CC_i686_unknown_linux_gnu: clang
-          CFLAGS_i686_unknown_linux_gnu: --target=i686-unknown-linux-gnu
+          CFLAGS_i686_unknown_linux_gnu: --target=i686-unknown-linux-gnu -ffreestanding
