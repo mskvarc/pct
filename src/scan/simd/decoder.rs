@@ -620,7 +620,9 @@ const fn fault(found: u64, no_digits: u64) -> Option<usize> {
 #[inline(always)]
 fn stops<V: Vector, M: Mode, const W: usize>(mut vectors: [V; W]) -> u64 {
     for lanes in &mut vectors {
-        *lanes = stop_lanes::<V, M>(*lanes);
+        // [`Block::escapes`] makes the compare for a `%` again. As it is, both are one, and the compiler takes two
+        // sixteens in one vector where it can. The lanes of [`stop_lanes`] would be a second copy.
+        *lanes = if M::PLUS { stop_lanes::<V, M>(*lanes) } else { lanes.eq(lanes.splat(b'%')) };
     }
     V::masks(vectors)
 }
