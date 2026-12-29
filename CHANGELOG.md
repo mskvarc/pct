@@ -28,9 +28,19 @@
 - rewrite the readme and add three reference pages
 - add benchmarks beside other libraries
 
+#### 📦 Dependencies
+
+- bump cc from 1.15.0 to 1.16.0 in /fuzz
+- bump proc-macro2 from 1.0.107 to 1.0.108 in /fuzz
+
 #### 👷 CI
 
+- bump taiki-e/install-action from 2.91.6 to 2.91.9
 - run the i686 miri job without 32-bit c headers
+
+#### 🧹 Chores
+
+- refresh lockfiles
 
 ## [5.1.0](https://github.com/mskvarc/pct/compare/v5.0.1...v5.1.0) - 2026-12-26
 
