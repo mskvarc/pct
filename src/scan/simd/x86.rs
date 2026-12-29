@@ -505,10 +505,14 @@ unsafe fn copy_short_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes, out: *m
     }
 }
 
-/// [`stops_short_avx2`] of fewer than four bytes: one vector, and a loop only where a byte stops.
+/// [`stops_short_avx2`] of fewer than four bytes: a test of the only byte, or one vector, and a loop only where a byte
+/// stops.
 #[target_feature(enable = "avx2,popcnt")]
 #[inline]
 fn stops_of_few_avx2(hay: &[u8], ascii: AsciiBits, high: HighBytes) -> u64 {
+    if let [byte] = hay {
+        return u64::from(!ascii.passes(*byte, high));
+    }
     let token = Sse::<Shuffle>::new();
     let (Some(&first), Some(&middle), Some(&last)) = (hay.first(), hay.get(hay.len() / 2), hay.last()) else {
         return 0;
