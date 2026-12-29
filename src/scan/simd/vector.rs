@@ -95,6 +95,12 @@ pub(crate) const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 3
 pub(crate) trait Words: Vector<Chunk = [u8; 16]> {
     /// The bytes of `low` in lanes 0 to 7 and those of `high` in lanes 8 to 15, in memory order.
     fn words(self, low: u64, high: u64) -> Self;
+
+    /// The bytes of the four words of four, one behind the other, in memory order.
+    #[inline(always)]
+    fn fours(self, [a, b, c, d]: [u32; 4]) -> Self {
+        self.words(u64::from(a) | u64::from(b) << 32, u64::from(c) | u64::from(d) << 32)
+    }
 }
 
 /// A sixteen-lane vector with the operations of escaping and decoding: the hex digits of each lane, shuffles within one

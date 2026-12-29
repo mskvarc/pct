@@ -41,6 +41,7 @@ use arch::{
     _mm_or_si128,
     _mm_packus_epi16,
     _mm_sad_epu8,
+    _mm_set_epi32,
     _mm_set_epi64x,
     _mm_set1_epi8,
     _mm_set1_epi64x,
@@ -428,6 +429,14 @@ impl<L: Copy> Words for Sse<L> {
     #[inline(always)]
     fn words(self, low: u64, high: u64) -> Sse<L> {
         Sse(vector_op!(_mm_set_epi64x(high.cast_signed(), low.cast_signed())), PhantomData)
+    }
+
+    #[inline(always)]
+    fn fours(self, [a, b, c, d]: [u32; 4]) -> Sse<L> {
+        Sse(
+            vector_op!(_mm_set_epi32(d.cast_signed(), c.cast_signed(), b.cast_signed(), a.cast_signed())),
+            PhantomData,
+        )
     }
 }
 

@@ -619,7 +619,7 @@ fn escape_more(src: &[u8], stops: u64, spelling: Spelling) -> Vec<u8> {
 /// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check.
 #[inline]
 pub(crate) fn surely_valid(bytes: &[u8]) -> bool {
-    validator::surely_valid(Neon::new(), bytes)
+    validator::surely_valid(Neon::new(), bytes, false)
 }
 
 /// Checks that every `%` of `bytes`, at most 32 of them, starts an escape.
@@ -650,7 +650,7 @@ pub(crate) fn members(bytes: &[u8], class: &ScanClass) -> bool {
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at.
 #[inline]
 pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
-    decoder::nothing_to_decode::<_, M>(Neon::new(), bytes, !M::STRICT)
+    decoder::nothing_to_decode::<_, M>(Neon::new(), bytes, !M::STRICT, false)
 }
 
 /// The marks of the first 64 bytes of the form `rest`, for its splitter. Out of line: one call serves every pair of

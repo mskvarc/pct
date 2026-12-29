@@ -742,10 +742,13 @@ impl WithAvx2 {
 }
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, with SSE2.
+///
+/// Four to fifteen bytes take one way, as in [`surely_valid`], but in a field of a form. The splitter of the form has
+/// read that one already, and two more loads then cost more than they save.
 #[target_feature(enable = "sse2")]
 #[inline]
 fn nothing_to_decode_sse2<M: Mode>(bytes: &[u8]) -> bool {
-    decoder::nothing_to_decode::<_, M>(Sse::<Baseline>::new(), bytes, !M::STRICT)
+    decoder::nothing_to_decode::<_, M>(Sse::<Baseline>::new(), bytes, !M::STRICT, !M::PLUS)
 }
 
 /// Whether `bytes`, at most 32 of them, hold nothing that decoding in mode `M` stops at, with SSE2 at every level.
@@ -758,7 +761,7 @@ pub(crate) fn nothing_to_decode<M: Mode>(bytes: &[u8]) -> bool {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn surely_valid_sse2(bytes: &[u8]) -> bool {
-    validator::surely_valid(Sse::<Baseline>::new(), bytes)
+    validator::surely_valid(Sse::<Baseline>::new(), bytes, true)
 }
 
 /// Whether the escapes of `bytes`, at most 32 of them, are known to be valid without the full check. The target enables

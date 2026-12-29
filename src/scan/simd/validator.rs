@@ -61,10 +61,12 @@ pub(super) fn block_mask<V: Vector>(token: V, block: &[u8; 64], marked: Marked<V
 /// bytes lies whole in the first word, and any other lies whole in the second or is cut by the end of the input, so
 /// each is checked in the word that holds it and no lane is moved to where it was read from. Fifteen bytes overlap by
 /// one, and an escape at the seventh byte would lie whole in neither.
+///
+/// `one_way` is that of [`nothing_to_decode`].
 #[inline(always)]
-pub(crate) fn surely_valid<V: Words>(token: V, bytes: &[u8]) -> bool {
+pub(crate) fn surely_valid<V: Words>(token: V, bytes: &[u8], one_way: bool) -> bool {
     // The very question of a decoding, first and for every length, so that the two are one where both are asked.
-    if nothing_to_decode::<V, Valid>(token, bytes, false) {
+    if nothing_to_decode::<V, Valid>(token, bytes, false, one_way) {
         return true;
     }
     let (lanes, own) = if let (true, Some(whole)) = (bytes.len() == 16, bytes.first_chunk::<16>()) {

@@ -21,6 +21,43 @@ pub(super) fn two_fours<V: Words>(token: V, bytes: &[u8]) -> Option<V> {
     Some(token.words(word, word))
 }
 
+/// Input of four to fifteen bytes as one vector of four words of four bytes, in which every byte of it is: from eight
+/// bytes on the vector of [`two_eights`], and for fewer the first four bytes twice and then the last four twice. `None`
+/// for other lengths.
+///
+/// It is for a CPU on which a branch that is predicted wrong costs more than two more loads. The lengths of short texts
+/// that follow one another, such as the parts of a URL, lie below eight and above it with no pattern, and here no branch
+/// depends on that.
+#[inline(always)]
+pub(super) fn four_fours<V: Words>(token: V, bytes: &[u8]) -> Option<V> {
+    let len = bytes.len();
+    let (4..16, Some(first), Some(last)) = (len, bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) else {
+        return None;
+    };
+    // Four from eight bytes on, and zero below. The compiler does not see that the two words lie in bounds.
+    let second = len >> 1 & 4;
+    #[expect(unsafe_code, reason = "a load without a check, which would be a branch")]
+    // SAFETY: there are at least four bytes, and at least eight where `second` is four.
+    let after_first = unsafe { word_at(bytes, second) };
+    #[expect(unsafe_code, reason = "as above")]
+    // SAFETY: as above, counted from the end.
+    let before_last = unsafe { word_at(bytes, len - 4 - second) };
+    Some(token.fours([u32::from_le_bytes(*first), after_first, before_last, u32::from_le_bytes(*last)]))
+}
+
+/// The four bytes of `bytes` from `at` on, the first one lowest.
+///
+/// # Safety
+///
+/// `at + 4` is at most the length of `bytes`.
+#[expect(unsafe_code, reason = "a load without a check")]
+#[inline(always)]
+unsafe fn word_at(bytes: &[u8], at: usize) -> u32 {
+    debug_assert!(at + 4 <= bytes.len(), "four bytes at {at} of {}", bytes.len());
+    // SAFETY: the caller says that the four bytes lie in `bytes`, and an array of bytes has no alignment.
+    u32::from_le_bytes(unsafe { bytes.as_ptr().add(at).cast::<[u8; 4]>().read() })
+}
+
 /// Input of four to fifteen bytes as the vector of [`two_eights`] or of [`two_fours`], and the bytes in a word of it.
 /// `None` for fewer than four bytes.
 #[inline(always)]

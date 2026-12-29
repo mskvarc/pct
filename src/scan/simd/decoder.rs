@@ -31,7 +31,7 @@ use crate::scan::{
     mode::Mode,
     scalar,
     simd::{
-        load::{two_eights, two_fours, vectors},
+        load::{four_fours, two_eights, two_fours, vectors},
         tables::kept_of,
         vector::{Compact, DecodeLanes, Expand, Vector, Words},
         wide::{STEP, Wide, low_half},
@@ -87,11 +87,13 @@ fn stop_lanes<V: Vector, M: Mode>(v: V) -> V {
 /// overlapping loads. Each length has a test of its own, so that every one reads its mask straight from its compare.
 ///
 /// With `trusted` the caller says that every `%` starts an escape or stays as it is, so that fewer than three bytes
-/// hold none that changes.
+/// hold none that changes. With `one_way` four to fifteen bytes take one way, as [`four_fours`] says.
 #[inline(always)]
-pub(crate) fn nothing_to_decode<V: Words, M: Mode>(token: V, bytes: &[u8], trusted: bool) -> bool {
+pub(crate) fn nothing_to_decode<V: Words, M: Mode>(token: V, bytes: &[u8], trusted: bool, one_way: bool) -> bool {
     if let (Some(first), Some(last)) = (bytes.first_chunk::<16>(), bytes.last_chunk::<16>()) {
         !stop_lanes::<V, M>(token.load(first)).or(stop_lanes::<V, M>(token.load(last))).any()
+    } else if one_way && let Some(words) = four_fours(token, bytes) {
+        !stop_lanes::<V, M>(words).any()
     } else if let Some(words) = two_eights(token, bytes) {
         !stop_lanes::<V, M>(words).any()
     } else if let Some(words) = two_fours(token, bytes) {

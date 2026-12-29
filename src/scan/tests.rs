@@ -700,7 +700,7 @@ mod modes {
         hex,
         oracle,
         scan::{
-            backends::{decodes, scalar_decoded},
+            backends::{decodes, scalar_decoded, validates},
             decode_onto,
             mode::{Checked, Form, Lenient, Valid},
             scalar,
@@ -741,6 +741,24 @@ mod modes {
             let mut out = Vec::new();
             assert_eq!(decode(bytes, &mut out), None, "form {name}");
             assert_eq!(out, field, "form {name} {label} {:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn no_length_starts_a_load_outside_of_the_text() {
+        // The allocation ends with the text, so Miri refuses a load that leaves it on either side. It gets each length
+        // with a `%` at the start and without one, the two answers of a look at the text.
+        for len in 0..=if cfg!(miri) { 17 } else { 33 } {
+            for at in (0..=len).step_by(if cfg!(miri) { len.max(1) } else { 1 }) {
+                let mut text = std::vec![b'a'; len].into_boxed_slice();
+                if let Some(byte) = text.get_mut(at) {
+                    *byte = b'%';
+                }
+                for (name, validate) in validates() {
+                    assert_eq!(validate(&text), scalar::validate(&text), "{name} {len} bytes with a `%` at {at}");
+                }
+                check_modes(&text, "one `%`");
+            }
         }
     }
 
