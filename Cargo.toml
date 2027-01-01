@@ -63,7 +63,7 @@ serde_qs = "1.1.3"
 serde_urlencoded = "0.7.1"
 sfv = "0.17.0"
 urlencoding = "2.1.3"
-urn-rs = "1.0.0"
+urn-rs = "2.1.1"
 
 [[test]]
 name = "rfc8187"

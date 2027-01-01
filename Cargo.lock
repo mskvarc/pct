@@ -456,6 +456,16 @@ dependencies = [
 
 [[package]]
 name = "pct"
+version = "5.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce11ad6ad5d538445f8ebdb580decca457d94a715006e34c6640b8a31bbed9b7"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "pct"
 version = "5.1.2"
 dependencies = [
  "criterion",
@@ -781,27 +791,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thiserror"
-version = "2.0.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.15",
- "unicode-ident",
-]
-
-[[package]]
 name = "tinytemplate"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -831,21 +820,12 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "urn-rs"
-version = "1.0.0"
+version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0567c4f6bc0d61751a24a164d01510a071b378fb0e0a8d91bc81d2778e68c0ac"
+checksum = "09dfe6dce61d3705334f24808aea267d8baefdd65517e2be7ecf43de5d6990b8"
 dependencies = [
- "urn-rs-core",
-]
-
-[[package]]
-name = "urn-rs-core"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4f450d46c56f894b15ba9d9c0dc3d12d5551f2a491abc9684b9773325d96e48"
-dependencies = [
+ "pct 5.1.1",
  "serde",
- "thiserror",
 ]
 
 [[package]]
