@@ -1,6 +1,6 @@
 [package]
 name = "pct"
-version = "5.1.1"
+version = "5.1.2"
 authors = ["Matej Škvarč <matej@skvarc.com>"]
 edition = "2024"
 rust-version = "1.89.0"
