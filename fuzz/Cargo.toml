@@ -15,7 +15,7 @@ pct = { path = "..", features = ["encoding_rs", "rfc2231", "serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # The format the `strings` target sends `Pct` and `PctBuf` through. A dependency, not a dev-dependency, because the
 # targets are binaries, which do not see dev-dependencies.
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 
 [[bin]]
 name = "scanners"
